@@ -1,0 +1,1263 @@
+diff --git a/packages/terminal/README.md b/packages/terminal/README.md
+index 2f4cf587..efab1da4 100644
+--- a/packages/terminal/README.md
++++ b/packages/terminal/README.md
+@@ -12,3 +12,18 @@ explicit conversation identifiers. Both headless and interactive PTYs are includ
+ Socket ownership follows the shell and its descendants (including Unix session
+ peers); printed URLs are not used for discovery. A stopped or removed terminal
+ contributes no ports. Detaching a view leaves a live service and its ports intact.
++
++## Workspace composition
++
++`@alwith/module-terminal/workspace` exports U's `TerminalWorkspacePane`,
++`TerminalWorkspaceMenuItem`, `useTerminalViewAvailable`, and
++`createTerminalViewPreferences`. The host supplies the terminal client, theme,
++window label, home directory, link routing, errors and a preference store.
++`terminalWorkspaceLocales` provides the existing default labels.
++
++The shared pane owns tabs, close ordering, search, rename, explicit cross-window
++view transfer and restoration. Preferences contain only view descriptors; commands,
++environments, output and process identities are not persisted. The application
++connects `preferences.adopt` and `preferences.close` to its session lifecycle.
++This candidate has not yet replaced U's composition or been wired into the
++generator's complete file workspace.
+diff --git a/packages/terminal/package.json b/packages/terminal/package.json
+index c54c42d2..8846bd4a 100644
+--- a/packages/terminal/package.json
++++ b/packages/terminal/package.json
+@@ -40,6 +40,10 @@
+     "./commands": {
+       "types": "./dist/generated/commands.d.ts",
+       "import": "./dist/generated/commands.js"
++    },
++    "./workspace": {
++      "types": "./dist/workspace.d.ts",
++      "import": "./dist/workspace.js"
+     }
+   },
+   "scripts": {
+@@ -51,7 +55,10 @@
+     "@xterm/xterm": "^6.0.0",
+     "@xterm/addon-fit": "^0.11.0",
+     "@xterm/addon-search": "^0.16.0",
+-    "@xterm/addon-web-links": "^0.12.0"
++    "@xterm/addon-web-links": "^0.12.0",
++    "@alwith/module-tabs": "^0.6.0",
++    "@nyssance/shadcn": "^4.23.4",
++    "lucide-react": "^1.78.0"
+   },
+   "peerDependencies": {
+     "react": "^19.3.1",
+@@ -62,7 +69,10 @@
+     "@types/bun": "^1.4.5",
+     "@types/react": "^19.3.0",
+     "@types/react-dom": "^19.3.0",
+-    "typescript": "^7.0.2"
++    "typescript": "^7.0.2",
++    "@happy-dom/global-registrator": "^21.0.4",
++    "@testing-library/react": "^16.3.3",
++    "@testing-library/jest-dom": "^8.0.0"
+   },
+   "sideEffects": [
+     "**/*.css"
+diff --git a/packages/terminal/tsconfig.json b/packages/terminal/tsconfig.json
+index aa33bf78..a9be0368 100644
+--- a/packages/terminal/tsconfig.json
++++ b/packages/terminal/tsconfig.json
+@@ -1 +1,18 @@
+-{ "extends": "@nyssance/tsconfig", "compilerOptions": { "jsx": "react-jsx", "types": ["bun"] }, "include": ["src"] }
++{
++  "extends": "@nyssance/tsconfig",
++  "compilerOptions": {
++    "jsx": "react-jsx",
++    "types": [
++      "bun"
++    ],
++    "paths": {
++      "@/*": [
++        "./node_modules/@nyssance/shadcn/dist/vega/*",
++        "../../node_modules/@nyssance/shadcn/dist/vega/*"
++      ]
++    }
++  },
++  "include": [
++    "src"
++  ]
++}
+diff --git a/packages/terminal/bunfig.toml b/packages/terminal/bunfig.toml
+new file mode 100644
+index 00000000..5d760657
+--- /dev/null
++++ b/packages/terminal/bunfig.toml
+@@ -0,0 +1,2 @@
++[test]
++preload = ["./test/setup-dom.ts"]
+diff --git a/packages/terminal/src/__tests__/view-preferences.test.ts b/packages/terminal/src/__tests__/view-preferences.test.ts
+new file mode 100644
+index 00000000..70849cb3
+--- /dev/null
++++ b/packages/terminal/src/__tests__/view-preferences.test.ts
+@@ -0,0 +1,72 @@
++import { beforeEach, expect, test, mock } from "bun:test"
++import type { TerminalClient } from "../index"
++import { createTerminalViewPreferences } from "../view-preferences"
++const mocks = {get: mock(), set: mock(), delete: mock(), list: mock(), register: mock(), rename: mock(), closeSession: mock(), adoptSession: mock()}
++const {remember: rememberTerminalViews, restore: restoreTerminalViews, close: closeConversationTerminals, adopt} = createTerminalViewPreferences(mocks as unknown as TerminalClient, mocks)
++beforeEach(() => Object.values(mocks).forEach(fn => fn.mockReset()))
++test("view preferences exclude headless relaunches, logs, commands and environments", async () => {
++  mocks.list.mockResolvedValue([
++    {
++      terminalId: "view",
++      cwd: "/project",
++      shell: "/bin/sh",
++      title: "Build",
++      interactive: true,
++      command: "secret",
++      env: { TOKEN: "private" },
++      text: "output"
++    },
++    { terminalId: "headless", interactive: false }
++  ])
++  await rememberTerminalViews("a", "view")
++  expect(mocks.set).toHaveBeenCalledWith("a", {
++    version: 1,
++    activeId: "view",
++    tabs: [{ terminalId: "view", cwd: "/project", shell: "/bin/sh", title: "Build" }]
++  })
++})
++test("explicit development view restoration registers metadata without starting shells and reuses live instances", async () => {
++  mocks.get.mockResolvedValue({
++    version: 1,
++    activeId: "saved",
++    tabs: [
++      { terminalId: "live", cwd: "/project", shell: "/bin/sh", title: "Live" },
++      { terminalId: "saved", cwd: "/project", shell: "/bin/sh", title: "Build" }
++    ]
++  })
++  mocks.list.mockResolvedValue([{ terminalId: "live" }])
++  mocks.register.mockResolvedValue({ terminalId: "saved", title: "sh" })
++  await expect(restoreTerminalViews("a")).resolves.toBe("saved")
++  expect(mocks.register).toHaveBeenCalledTimes(1)
++  expect(mocks.register).toHaveBeenCalledWith({
++    sessionId: "a",
++    terminalId: "saved",
++    cwd: "/project",
++    shell: "/bin/sh"
++  })
++  expect(mocks.rename).toHaveBeenCalledWith(expect.objectContaining({ terminalId: "saved" }), "Build")
++})
++test("conversation cleanup removes descriptors only after native cleanup succeeds", async () => {
++  mocks.closeSession.mockRejectedValueOnce(new Error("child still running"))
++  await expect(closeConversationTerminals("a")).rejects.toThrow("child still running")
++  expect(mocks.delete).not.toHaveBeenCalled()
++  mocks.closeSession.mockResolvedValueOnce(undefined)
++  await closeConversationTerminals("a")
++  expect(mocks.delete).toHaveBeenCalledTimes(1)
++  expect(mocks.delete).toHaveBeenCalledWith("a")
++})
++
++test("draft replacement hands native ownership over before moving view preferences", async () => {
++  const saved = {version:1, tabs:[], activeId:null}
++  mocks.get.mockResolvedValue(saved)
++  mocks.adoptSession.mockRejectedValueOnce(new Error("ownership failed"))
++  await expect(adopt("draft", "replacement")).rejects.toThrow("ownership failed")
++  expect(mocks.set).not.toHaveBeenCalled()
++  expect(mocks.delete).not.toHaveBeenCalled()
++  mocks.adoptSession.mockResolvedValueOnce(undefined)
++  await adopt("draft", "replacement")
++  expect(mocks.set).toHaveBeenCalledTimes(1)
++  expect(mocks.set).toHaveBeenCalledWith("replacement", saved)
++  expect(mocks.delete).toHaveBeenCalledTimes(1)
++  expect(mocks.delete).toHaveBeenCalledWith("draft")
++})
+diff --git a/packages/terminal/src/__tests__/workspace.test.tsx b/packages/terminal/src/__tests__/workspace.test.tsx
+new file mode 100644
+index 00000000..0c0bdd6d
+--- /dev/null
++++ b/packages/terminal/src/__tests__/workspace.test.tsx
+@@ -0,0 +1,192 @@
++import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
++import { beforeEach, afterEach, expect, test, mock } from "bun:test"
++import * as matchers from "@testing-library/jest-dom/matchers"
++import type { TestingLibraryMatchers } from "@testing-library/jest-dom/matchers"
++import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
++import type { TerminalClient } from "../index"
++import type { TerminalWorkspaceHost } from "../workspace"
++expect.extend(matchers)
++declare module "bun:test" {
++  interface Matchers<T = unknown> extends Omit<TestingLibraryMatchers<ReturnType<typeof expect.stringContaining>, T>, "toBeEmpty"> {}
++}
++const vi = { fn: mock }
++const mocks = {
++ capabilities: mock(), openPane: mock(), list: mock(), snapshot: mock(), activate: mock(), register: mock(), close: mock(), restore: mock(), remember: mock()
++}
++mock.module("../react", () => ({ TerminalView: ({snapshot}: {snapshot: {terminalId:string}}) => <div data-testid="terminal-view">{snapshot.terminalId}</div> }))
++const {TerminalWorkspacePane, TerminalWorkspaceMenuItem} = await import("../workspace")
++const host: TerminalWorkspaceHost = {
++ client: mocks as unknown as TerminalClient,
++ t: key => key, dark: true, windowLabel: "main", homeDirectory: async () => "/home/test",
++ preferences: {remember: mocks.remember, restore: mocks.restore, adopt: async () => {}, close: async () => {}},
++ openLink: async () => {}, reportError: error => { throw error }
++}
++beforeEach(() => {
++ Object.values(mocks).forEach(fn => fn.mockReset())
++ mocks.restore.mockResolvedValue(null)
++ mocks.remember.mockResolvedValue(undefined)
++})
++afterEach(cleanup)
++function mount() {
++ return render(<DropdownMenu open><DropdownMenuTrigger>Menu</DropdownMenuTrigger><DropdownMenuContent><TerminalWorkspaceMenuItem host={host} onOpen={() => mocks.openPane("terminal")} shortcut="⌘J" /></DropdownMenuContent></DropdownMenu>)
++}
++test("unsupported native capability hides the terminal entry", async () => {
++  mocks.capabilities.mockResolvedValue({ interactiveView: false, headless: true })
++  mount()
++  await waitFor(() => expect(mocks.capabilities).toHaveBeenCalledOnce())
++  expect(screen.queryByRole("menuitem", { name: /^terminal\.open/ })).not.toBeInTheDocument()
++})
++test("native interactive capability exposes the terminal entry in every build", async () => {
++  mocks.capabilities.mockResolvedValue({ interactiveView: true, headless: true })
++  mount()
++  const button = await screen.findByRole("menuitem", { name: /^terminal\.open/ })
++  fireEvent.click(button)
++  expect(mocks.openPane).toHaveBeenCalledWith("terminal")
++})
++
++test("terminal uses workspace tabs with per-tab close and no permanent control or hint rows", async () => {
++  let entries = [
++    { terminalId: "one", title: "zsh", cwd: "/work", interactive: true, ownerWindow: "main", viewOwnerWindow: null },
++    { terminalId: "two", title: "server", cwd: "/work", interactive: true, ownerWindow: "main", viewOwnerWindow: null }
++  ]
++  let active = "one"
++  mocks.capabilities.mockResolvedValue({ interactiveView: true, headless: true })
++  mocks.list.mockImplementation(() => Promise.resolve(entries))
++  mocks.snapshot.mockImplementation(() => Promise.resolve(entries.find((entry) => entry.terminalId === active) ?? null))
++  mocks.activate.mockImplementation((_session: string, id: string) => {
++    active = id
++    return Promise.resolve()
++  })
++  mocks.close.mockImplementation((entry: { terminalId: string }) => {
++    entries = entries.filter((item) => item.terminalId !== entry.terminalId)
++    return Promise.resolve()
++  })
++  const { container } = render(<TerminalWorkspacePane host={host} sessionId="chat-one" cwd="/work" onClose={vi.fn()} />)
++  const tab = await screen.findByRole("tab", { name: "server" })
++  expect(tab.closest(".alwith-workspace-tabbar")).not.toBeNull()
++  expect(screen.queryByRole("button", { name: "terminal.restart" })).not.toBeInTheDocument()
++  expect(screen.queryByRole("button", { name: "terminal.stop" })).not.toBeInTheDocument()
++  expect(screen.queryByRole("textbox")).not.toBeInTheDocument()
++  expect(screen.queryByText("/work")).not.toBeInTheDocument()
++  fireEvent.click(tab)
++  await waitFor(() => expect(mocks.activate).toHaveBeenCalledWith("chat-one", "two"))
++  expect(await screen.findByRole("tabpanel")).toHaveAttribute("id", "terminal-panel-two")
++  fireEvent.click(screen.getByRole("button", { name: "terminal.close server" }))
++  await waitFor(() => expect(screen.queryByRole("tab", { name: "server" })).not.toBeInTheDocument())
++  expect(mocks.close).toHaveBeenCalledWith(expect.objectContaining({ terminalId: "two" }))
++  expect(screen.getByRole("tab", { name: "zsh" })).toHaveAttribute("aria-selected", "true")
++  fireEvent.keyDown(container.querySelector("[data-terminal-workspace]")!, { key: "f", metaKey: true })
++  expect(screen.getByRole("textbox", { name: "terminal.search" })).toHaveFocus()
++  fireEvent.keyDown(screen.getByRole("textbox"), { key: "Escape" })
++  expect(screen.queryByRole("textbox")).not.toBeInTheDocument()
++})
++
++test("a poll started before close cannot restore a deleted terminal tab", async () => {
++  const entry = {
++    terminalId: "closing",
++    title: "zsh",
++    cwd: "/work",
++    interactive: true,
++    ownerWindow: "main",
++    viewOwnerWindow: null
++  }
++  let entries = [entry]
++  mocks.capabilities.mockResolvedValue({ interactiveView: true, headless: true })
++  mocks.list.mockImplementation(() => Promise.resolve(entries))
++  mocks.snapshot.mockImplementation(() => Promise.resolve(entries[0] ?? null))
++  mocks.close.mockImplementation(() => {
++    entries = []
++    return Promise.resolve()
++  })
++  const { unmount } = render(<TerminalWorkspacePane host={host} sessionId="chat-close" cwd="/work" onClose={vi.fn()} />)
++  await screen.findByRole("tab", { name: "zsh" })
++  let finish!: (entries: (typeof entry)[]) => void
++  const pending = new Promise<(typeof entry)[]>((resolve) => {
++    finish = resolve
++  })
++  mocks.list.mockImplementationOnce(() => pending)
++  try {
++    const readsBeforePoll = mocks.list.mock.calls.length
++    await waitFor(() => expect(mocks.list.mock.calls.length).toBe(readsBeforePoll + 1))
++    expect(mocks.list).toHaveBeenCalledTimes(readsBeforePoll + 1)
++    await act(() => {
++      fireEvent.click(screen.getByRole("button", { name: "terminal.close zsh" }))
++      return Promise.resolve()
++    })
++    expect(screen.queryByRole("tab", { name: "zsh" })).not.toBeInTheDocument()
++    await act(async () => {
++      finish([entry])
++      await pending
++    })
++    expect(screen.queryByRole("tab", { name: "zsh" })).not.toBeInTheDocument()
++    expect(screen.queryByTestId("terminal-view")).not.toBeInTheDocument()
++    expect(mocks.close).toHaveBeenCalledOnce()
++  } finally {
++    unmount()
++  }
++})
++
++test("headless startup keeps the selected view while allowing manual selection", async () => {
++  const view = { terminalId: "view", title: "shell", cwd: "/work", interactive: true }
++  const headless = {
++    terminalId: "headless",
++    title: "background",
++    cwd: "/work",
++    interactive: false
++  }
++  let entries = [view]
++  let nativeActive = view
++  mocks.capabilities.mockResolvedValue({ interactiveView: true, headless: true })
++  mocks.list.mockImplementation(async () => entries)
++  mocks.snapshot.mockImplementation(async () => nativeActive)
++  mocks.activate.mockImplementation(async (_session: string, id: string) => {
++    nativeActive = entries.find((entry) => entry.terminalId === id)!
++  })
++  const { unmount } = render(<TerminalWorkspacePane host={host} sessionId="chat-background" cwd="/work" onClose={vi.fn()} />)
++  try {
++    await act(async () => {})
++    expect(screen.getByRole("tab", { name: "shell" })).toHaveAttribute("aria-selected", "true")
++    entries = [view, headless]
++    nativeActive = headless
++    await act(async () => {
++      await new Promise(resolve => setTimeout(resolve, 550))
++    })
++    expect(screen.getByRole("tab", { name: "shell" })).toHaveAttribute("aria-selected", "true")
++    expect(screen.getByRole("tab", { name: "background" })).toHaveAttribute("aria-selected", "false")
++    expect(screen.getByTestId("terminal-view")).toHaveTextContent("view")
++    fireEvent.click(screen.getByRole("tab", { name: "background" }))
++    await act(async () => {
++      await new Promise(resolve => setTimeout(resolve, 550))
++    })
++    expect(screen.getByTestId("terminal-view")).toHaveTextContent("headless")
++    const created = { ...view, terminalId: "created", title: "new shell" }
++    mocks.register.mockImplementation(async () => {
++      entries = [...entries, created]
++      nativeActive = created
++      return created
++    })
++    await act(async () => {
++      fireEvent.click(screen.getByRole("button", { name: "terminal.new" }))
++    })
++    expect(screen.getByRole("tab", { name: "new shell" })).toHaveAttribute("aria-selected", "true")
++  } finally {
++    unmount()
++  }
++})
++
++test("reopening the pane restores the saved view instead of the background active terminal", async () => {
++  const view = { terminalId: "view", title: "shell", cwd: "/work", interactive: true }
++  const headless = {
++    terminalId: "headless",
++    title: "background",
++    cwd: "/work",
++    interactive: false
++  }
++  mocks.capabilities.mockResolvedValue({ interactiveView: true, headless: true })
++  mocks.list.mockResolvedValue([view, headless])
++  mocks.snapshot.mockResolvedValue(headless)
++  mocks.restore.mockResolvedValue("view")
++  render(<TerminalWorkspacePane host={host} sessionId="chat-restored" cwd="/work" onClose={vi.fn()} />)
++  await waitFor(() => expect(screen.getByRole("tab", { name: "shell" })).toHaveAttribute("aria-selected", "true"))
++  expect(screen.getByTestId("terminal-view")).toHaveTextContent("view")
++})
+diff --git a/packages/terminal/src/styles.d.ts b/packages/terminal/src/styles.d.ts
+new file mode 100644
+index 00000000..d7e961ee
+--- /dev/null
++++ b/packages/terminal/src/styles.d.ts
+@@ -0,0 +1 @@
++declare module "*.css"
+diff --git a/packages/terminal/src/view-preferences.ts b/packages/terminal/src/view-preferences.ts
+new file mode 100644
+index 00000000..cbda0cf0
+--- /dev/null
++++ b/packages/terminal/src/view-preferences.ts
+@@ -0,0 +1,63 @@
++import type { TerminalClient, TerminalSnapshot } from "./index"
++
++type Descriptor = Pick<TerminalSnapshot, "terminalId" | "cwd" | "shell" | "title">
++type Views = { version: 1; tabs: Descriptor[]; activeId: string | null }
++export interface TerminalViewStore {
++  get: <T>(key: string) => Promise<T | null | undefined>
++  set: <T>(key: string, value: T) => Promise<unknown>
++  delete: (key: string) => Promise<unknown>
++}
++export interface TerminalViewPreferences {
++  remember: (sessionId: string, activeId: string | null) => Promise<void>
++  restore: (sessionId: string) => Promise<string | null>
++  adopt: (sessionId: string, intoSessionId: string) => Promise<void>
++  close: (sessionId: string) => Promise<void>
++}
++export function createTerminalViewPreferences(terminalClient: TerminalClient, store: TerminalViewStore): TerminalViewPreferences {
++/** Preferences contain view descriptors only, never commands, logs, environments or live process identities. */
++async function rememberTerminalViews(sessionId: string, activeId: string | null): Promise<void> {
++  const tabs = (await terminalClient.list(sessionId))
++    .filter((entry) => entry.interactive)
++    .map(({ terminalId, cwd, shell, title }) => ({ terminalId, cwd, shell, title }))
++  await store.set(sessionId, { version: 1, tabs, activeId } satisfies Views)
++}
++async function restoreTerminalViews(sessionId: string): Promise<string | null> {
++  const saved = await store.get<Views>(sessionId)
++  if (!saved) return null
++  if (
++    saved.version !== 1 ||
++    !Array.isArray(saved.tabs) ||
++    (saved.activeId !== null && typeof saved.activeId !== "string")
++  )
++    throw new Error("Invalid terminal view preferences")
++  const existing = await terminalClient.list(sessionId)
++  for (const tab of saved.tabs) {
++    if (
++      ![tab.terminalId, tab.cwd, tab.shell, tab.title].every((value) => typeof value === "string" && value.length > 0)
++    )
++      throw new Error("Invalid terminal view descriptor")
++    if (existing.some((entry) => entry.terminalId === tab.terminalId)) continue
++    const registered = await terminalClient.register({
++      sessionId,
++      terminalId: tab.terminalId,
++      cwd: tab.cwd,
++      shell: tab.shell
++    })
++    if (registered.title !== tab.title) await terminalClient.rename(registered, tab.title)
++  }
++  return saved.activeId
++}
++/** A draft replaced by another, as when its model changes, hands its terminals and their saved views to the new one. */
++async function adoptConversationTerminals(sessionId: string, intoSessionId: string): Promise<void> {
++  await terminalClient.adoptSession(sessionId, intoSessionId)
++  const saved = await store.get<Views>(sessionId)
++  if (saved) await store.set(intoSessionId, saved)
++  await store.delete(sessionId)
++}
++async function closeConversationTerminals(sessionId: string): Promise<void> {
++  await terminalClient.closeSession(sessionId)
++  await store.delete(sessionId)
++}
++
++return { remember: rememberTerminalViews, restore: restoreTerminalViews, adopt: adoptConversationTerminals, close: closeConversationTerminals }
++}
+diff --git a/packages/terminal/src/workspace-dialog.tsx b/packages/terminal/src/workspace-dialog.tsx
+new file mode 100644
+index 00000000..e0e2bd1e
+--- /dev/null
++++ b/packages/terminal/src/workspace-dialog.tsx
+@@ -0,0 +1,102 @@
++import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
++
++import { Button } from "@/components/ui/button"
++import {
++  Dialog,
++  DialogContent,
++  DialogDescription,
++  DialogFooter,
++  DialogHeader,
++  DialogTitle
++} from "@/components/ui/dialog"
++import { Input } from "@/components/ui/input"
++export interface DialogRequest {
++  title: string
++  detail: string
++  initial?: string
++  choices: readonly { label: string; value: string }[]
++}
++export function useTerminalDialog(t: (key: string) => string): { ask: (request: DialogRequest) => Promise<string | null>; dialog: ReactNode } {
++  const [request, setRequest] = useState<DialogRequest | null>(null),
++    [input, setInput] = useState("")
++  const pending = useRef<{ request: DialogRequest; resolve: (value: string | null) => void }[]>([])
++  const active = useRef<((value: string | null) => void) | null>(null)
++  useEffect(() => () => {
++    active.current?.(null)
++    active.current = null
++    for (const item of pending.current.splice(0)) item.resolve(null)
++  }, [])
++  const next = useCallback((): void => {
++    const item = pending.current.shift()
++    if (!item) {
++      active.current = null
++      setRequest(null)
++      return
++    }
++    active.current = item.resolve
++    setRequest(item.request)
++    setInput(item.request.initial ?? "")
++  }, [])
++  const ask = useCallback(
++    (value: DialogRequest): Promise<string | null> =>
++      new Promise((resolve) => {
++        pending.current.push({ request: value, resolve })
++        if (active.current === null) next()
++      }),
++    [next]
++  )
++  function finish(value: string | null): void {
++    const resolve = active.current
++    if (resolve !== null) resolve(value)
++    next()
++  }
++  const dialog = (
++    <Dialog
++      open={request !== null}
++      onOpenChange={(open) => {
++        if (!open) finish(null)
++      }}
++    >
++      <DialogContent>
++        {request && (
++          <form
++            onSubmit={(event) => {
++              event.preventDefault()
++              if (request.initial !== undefined && input.trim()) finish(input)
++            }}
++          >
++            <DialogHeader>
++              <DialogTitle>{request.title}</DialogTitle>
++              <DialogDescription className="break-all whitespace-pre-wrap">{request.detail}</DialogDescription>
++            </DialogHeader>
++            {request.initial !== undefined && (
++              <Input
++                autoFocus
++                className="my-4"
++                aria-label={request.title}
++                value={input}
++                onChange={(event) => setInput(event.target.value)}
++              />
++            )}
++            <DialogFooter className="mt-4">
++              <Button type="button" onClick={() => finish(null)}>
++                {t("workspace.cancel")}
++              </Button>
++              {request.choices.map((choice) => (
++                <Button
++                  key={choice.value}
++                  type="button"
++                  disabled={request.initial !== undefined && !input.trim()}
++                  onClick={() => finish(request.initial === undefined ? choice.value : input)}
++                >
++                  {choice.label}
++                </Button>
++              ))}
++            </DialogFooter>
++          </form>
++        )}
++      </DialogContent>
++    </Dialog>
++  )
++  return { ask, dialog }
++}
+diff --git a/packages/terminal/src/workspace-locales.ts b/packages/terminal/src/workspace-locales.ts
+new file mode 100644
+index 00000000..08314b1e
+--- /dev/null
++++ b/packages/terminal/src/workspace-locales.ts
+@@ -0,0 +1,302 @@
++// Default terminal workspace labels extracted from U.
++export const terminalWorkspaceLocales = {
++  "ar": {
++    "terminal": {
++      "title": "Terminal",
++      "open": "Open terminal",
++      "new": "New terminal",
++      "stop": "Stop terminal",
++      "close": "Close terminal",
++      "hide": "Hide terminal",
++      "restart": "Restart terminal",
++      "reopen": "Reopen closed terminal",
++      "search": "Search terminal output",
++      "rename": "Terminal name",
++      "moveHere": "Move terminal to this window"
++    },
++    "workspace": {
++      "save": "يحفظ",
++      "cancel": "يلغي",
++      "closeOthers": "أغلق الآخرين",
++      "closeRight": "قريب من اليمين",
++      "closeSaved": "تم الحفظ",
++      "closeAll": "إغلاق الكل"
++    }
++  },
++  "de": {
++    "terminal": {
++      "title": "Terminal",
++      "open": "Open terminal",
++      "new": "New terminal",
++      "stop": "Stop terminal",
++      "close": "Close terminal",
++      "hide": "Hide terminal",
++      "restart": "Restart terminal",
++      "reopen": "Reopen closed terminal",
++      "search": "Search terminal output",
++      "rename": "Terminal name",
++      "moveHere": "Move terminal to this window"
++    },
++    "workspace": {
++      "save": "Speichern",
++      "cancel": "Abbrechen",
++      "closeOthers": "Andere schließen",
++      "closeRight": "Rechte schließen",
++      "closeSaved": "Gespeicherte schließen",
++      "closeAll": "Alle schließen"
++    }
++  },
++  "en": {
++    "terminal": {
++      "title": "Terminal",
++      "open": "Open terminal",
++      "new": "New terminal",
++      "stop": "Stop terminal",
++      "close": "Close terminal",
++      "hide": "Hide terminal",
++      "restart": "Restart terminal",
++      "reopen": "Reopen closed terminal",
++      "search": "Search terminal output",
++      "rename": "Terminal name",
++      "moveHere": "Move terminal to this window"
++    },
++    "workspace": {
++      "save": "Save",
++      "cancel": "Cancel",
++      "closeOthers": "Close others",
++      "closeRight": "Close to the right",
++      "closeSaved": "Close saved",
++      "closeAll": "Close all"
++    }
++  },
++  "es": {
++    "terminal": {
++      "title": "Terminal",
++      "open": "Open terminal",
++      "new": "New terminal",
++      "stop": "Stop terminal",
++      "close": "Close terminal",
++      "hide": "Hide terminal",
++      "restart": "Restart terminal",
++      "reopen": "Reopen closed terminal",
++      "search": "Search terminal output",
++      "rename": "Terminal name",
++      "moveHere": "Move terminal to this window"
++    },
++    "workspace": {
++      "save": "Guardar",
++      "cancel": "Cancelar",
++      "closeOthers": "Cerrar otras",
++      "closeRight": "Cerrar a la derecha",
++      "closeSaved": "Cerrar guardadas",
++      "closeAll": "Cerrar todas"
++    }
++  },
++  "fr": {
++    "terminal": {
++      "title": "Terminal",
++      "open": "Open terminal",
++      "new": "New terminal",
++      "stop": "Stop terminal",
++      "close": "Close terminal",
++      "hide": "Hide terminal",
++      "restart": "Restart terminal",
++      "reopen": "Reopen closed terminal",
++      "search": "Search terminal output",
++      "rename": "Terminal name",
++      "moveHere": "Move terminal to this window"
++    },
++    "workspace": {
++      "save": "Enregistrer",
++      "cancel": "Annuler",
++      "closeOthers": "Fermer les autres",
++      "closeRight": "Fermer à droite",
++      "closeSaved": "Fermer enregistrés",
++      "closeAll": "Tout fermer"
++    }
++  },
++  "hi": {
++    "terminal": {
++      "title": "Terminal",
++      "open": "Open terminal",
++      "new": "New terminal",
++      "stop": "Stop terminal",
++      "close": "Close terminal",
++      "hide": "Hide terminal",
++      "restart": "Restart terminal",
++      "reopen": "Reopen closed terminal",
++      "search": "Search terminal output",
++      "rename": "Terminal name",
++      "moveHere": "Move terminal to this window"
++    },
++    "workspace": {
++      "save": "सहेजें",
++      "cancel": "रद्द करें",
++      "closeOthers": "अन्य बंद करें",
++      "closeRight": "दाईं ओर बंद करें",
++      "closeSaved": "सहेजे गए बंद करें",
++      "closeAll": "सभी बंद करें"
++    }
++  },
++  "id": {
++    "terminal": {
++      "title": "Terminal",
++      "open": "Open terminal",
++      "new": "New terminal",
++      "stop": "Stop terminal",
++      "close": "Close terminal",
++      "hide": "Hide terminal",
++      "restart": "Restart terminal",
++      "reopen": "Reopen closed terminal",
++      "search": "Search terminal output",
++      "rename": "Terminal name",
++      "moveHere": "Move terminal to this window"
++    },
++    "workspace": {
++      "save": "Simpan",
++      "cancel": "Batal",
++      "closeOthers": "Tutup lainnya",
++      "closeRight": "Tutup ke kanan",
++      "closeSaved": "Tutup yang tersimpan",
++      "closeAll": "Tutup semua"
++    }
++  },
++  "it": {
++    "terminal": {
++      "title": "Terminal",
++      "open": "Open terminal",
++      "new": "New terminal",
++      "stop": "Stop terminal",
++      "close": "Close terminal",
++      "hide": "Hide terminal",
++      "restart": "Restart terminal",
++      "reopen": "Reopen closed terminal",
++      "search": "Search terminal output",
++      "rename": "Terminal name",
++      "moveHere": "Move terminal to this window"
++    },
++    "workspace": {
++      "save": "Salva",
++      "cancel": "Annulla",
++      "closeOthers": "Chiudi le altre",
++      "closeRight": "Chiudi a destra",
++      "closeSaved": "Chiudi salvate",
++      "closeAll": "Chiudi tutte"
++    }
++  },
++  "ja": {
++    "terminal": {
++      "title": "Terminal",
++      "open": "Open terminal",
++      "new": "New terminal",
++      "stop": "Stop terminal",
++      "close": "Close terminal",
++      "hide": "Hide terminal",
++      "restart": "Restart terminal",
++      "reopen": "Reopen closed terminal",
++      "search": "Search terminal output",
++      "rename": "Terminal name",
++      "moveHere": "Move terminal to this window"
++    },
++    "workspace": {
++      "save": "保存",
++      "cancel": "キャンセル",
++      "closeOthers": "他を閉じる",
++      "closeRight": "右側を閉じる",
++      "closeSaved": "保存済みを閉じる",
++      "closeAll": "すべて閉じる"
++    }
++  },
++  "ko": {
++    "terminal": {
++      "title": "Terminal",
++      "open": "Open terminal",
++      "new": "New terminal",
++      "stop": "Stop terminal",
++      "close": "Close terminal",
++      "hide": "Hide terminal",
++      "restart": "Restart terminal",
++      "reopen": "Reopen closed terminal",
++      "search": "Search terminal output",
++      "rename": "Terminal name",
++      "moveHere": "Move terminal to this window"
++    },
++    "workspace": {
++      "save": "저장",
++      "cancel": "취소",
++      "closeOthers": "다른 탭 닫기",
++      "closeRight": "오른쪽 닫기",
++      "closeSaved": "저장된 항목 닫기",
++      "closeAll": "모두 닫기"
++    }
++  },
++  "pt-BR": {
++    "terminal": {
++      "title": "Terminal",
++      "open": "Open terminal",
++      "new": "New terminal",
++      "stop": "Stop terminal",
++      "close": "Close terminal",
++      "hide": "Hide terminal",
++      "restart": "Restart terminal",
++      "reopen": "Reopen closed terminal",
++      "search": "Search terminal output",
++      "rename": "Terminal name",
++      "moveHere": "Move terminal to this window"
++    },
++    "workspace": {
++      "save": "Salvar",
++      "cancel": "Cancelar",
++      "closeOthers": "Fechar outras",
++      "closeRight": "Fechar à direita",
++      "closeSaved": "Fechar salvas",
++      "closeAll": "Fechar todas"
++    }
++  },
++  "ru": {
++    "terminal": {
++      "title": "Terminal",
++      "open": "Open terminal",
++      "new": "New terminal",
++      "stop": "Stop terminal",
++      "close": "Close terminal",
++      "hide": "Hide terminal",
++      "restart": "Restart terminal",
++      "reopen": "Reopen closed terminal",
++      "search": "Search terminal output",
++      "rename": "Terminal name",
++      "moveHere": "Move terminal to this window"
++    },
++    "workspace": {
++      "save": "Сохранить",
++      "cancel": "Отмена",
++      "closeOthers": "Закрыть другие",
++      "closeRight": "Закрыть справа",
++      "closeSaved": "Закрыть сохранённые",
++      "closeAll": "Закрыть все"
++    }
++  },
++  "zh-CN": {
++    "terminal": {
++      "title": "终端",
++      "open": "打开终端",
++      "new": "新建终端",
++      "stop": "停止终端",
++      "close": "关闭终端",
++      "hide": "隐藏终端",
++      "restart": "重启终端",
++      "reopen": "重新打开已关闭终端",
++      "search": "搜索终端输出",
++      "rename": "终端名称",
++      "moveHere": "将终端移到此窗口"
++    },
++    "workspace": {
++      "save": "保存",
++      "cancel": "取消",
++      "closeOthers": "关闭其他",
++      "closeRight": "关闭右侧",
++      "closeSaved": "关闭已保存",
++      "closeAll": "关闭全部"
++    }
++  }
++} as const
+diff --git a/packages/terminal/src/workspace.tsx b/packages/terminal/src/workspace.tsx
+new file mode 100644
+index 00000000..c17b2294
+--- /dev/null
++++ b/packages/terminal/src/workspace.tsx
+@@ -0,0 +1,387 @@
++import { createTabController, type TabController } from "@alwith/module-tabs/core"
++import { TabActionButton, TabStrip } from "@alwith/module-tabs/react"
++import type { TerminalClient, TerminalSnapshot } from "./index"
++import "@alwith/module-tabs/styles.css"
++import { TerminalIcon, XIcon } from "lucide-react"
++import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
++
++import { Button } from "@/components/ui/button"
++import { ContextMenuItem } from "@/components/ui/context-menu"
++import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
++import { Input } from "@/components/ui/input"
++import { Kbd } from "@/components/ui/kbd"
++
++
++const TerminalView = lazy(async () => {
++  await import("./styles.css")
++  return { default: (await import("./react")).TerminalView }
++})
++import { useTerminalDialog } from "./workspace-dialog"
++import type { TerminalViewPreferences } from "./view-preferences"
++export { createTerminalViewPreferences } from "./view-preferences"
++export type { TerminalViewPreferences, TerminalViewStore } from "./view-preferences"
++
++export interface TerminalWorkspaceHost {
++  client: TerminalClient
++  t: (key: string) => string
++  dark: boolean
++  windowLabel: string
++  homeDirectory: () => Promise<string>
++  preferences: TerminalViewPreferences
++  openLink: (sessionId: string, url: string) => Promise<void>
++  reportError: (error: unknown) => void
++}
++/** Native build capability, including embedded frontend development candidates. */
++export function useTerminalViewAvailable(host: Pick<TerminalWorkspaceHost, "client" | "reportError">) {
++  const {client: terminalClient, reportError: report} = host
++  const [available, setAvailable] = useState(false)
++  useEffect(() => {
++    let disposed = false
++    void terminalClient
++      .capabilities()
++      .then((capabilities) => {
++        if (!disposed) setAvailable(capabilities.interactiveView)
++      })
++      .catch(report)
++    return () => {
++      disposed = true
++    }
++  }, [terminalClient, report])
++  return available
++}
++export function TerminalWorkspaceMenuItem({ host, onOpen, shortcut }: {
++  host: TerminalWorkspaceHost
++  onOpen: () => void
++  shortcut: string
++}) {
++  const available = useTerminalViewAvailable(host), { t } = host
++  if (!available) return null
++  return (
++    <DropdownMenuItem
++      className="whitespace-nowrap"
++      onClick={() => {
++        onOpen()
++      }}
++    >
++      <TerminalIcon className="size-4 shrink-0 text-muted-foreground" />
++      <span className="flex-1">{t("terminal.open")}</span>
++      <Kbd className="ms-auto shrink-0 bg-muted px-1.5">{shortcut}</Kbd>
++    </DropdownMenuItem>
++  )
++}
++export function TerminalWorkspacePane({
++  host,
++  sessionId,
++  cwd,
++  onClose
++}: {
++  host: TerminalWorkspaceHost
++  sessionId: string
++  cwd: string | null
++  onClose: () => void
++}) {
++  const available = useTerminalViewAvailable(host)
++  const { client: terminalClient, t, reportError: report, homeDirectory: homeDir } = host
++  const { remember: rememberTerminalViews, restore: restoreTerminalViews } = host.preferences
++  const [entries, setEntries] = useState<TerminalSnapshot[]>([]),
++    [active, setActive] = useState<string | null>(null),
++    [loading, setLoading] = useState(false),
++    [searchOpen, setSearchOpen] = useState(false),
++    [search, setSearch] = useState(""),
++    [transfer, setTransfer] = useState<{ terminalId: string; from: string } | null>(null)
++  const { ask, dialog } = useTerminalDialog(t)
++  const lifecycle = useMemo(() => ({ sessionId, revision: 0, closing: 0 }), [sessionId])
++  const entriesRef = useRef(entries)
++  const searchFocus = useRef<HTMLElement | null>(null)
++  entriesRef.current = entries
++  const readTerminals = useCallback(async () => {
++    if (lifecycle.closing) return null
++    const revision = lifecycle.revision
++    try {
++      const result = await Promise.all([terminalClient.list(sessionId), terminalClient.snapshot(sessionId)])
++      return lifecycle.revision === revision ? result : null
++    } catch (error) {
++      if (lifecycle.revision !== revision) return null
++      throw error
++    }
++  }, [sessionId, lifecycle])
++  const refresh = useCallback(async () => {
++    const result = await readTerminals()
++    if (!result) return
++    const [next, nativeActive] = result
++    const selected = nativeActive?.terminalId ?? next.at(-1)?.terminalId ?? null
++    setEntries(next)
++    setActive((id) => (next.some((entry) => entry.terminalId === id) ? id : selected))
++    if (selected && !nativeActive) await terminalClient.activate(sessionId, selected)
++  }, [sessionId, readTerminals])
++  useEffect(() => {
++    if (!available) return
++    let disposed = false,
++      initialized = false
++    const run = async () => {
++      if (!initialized) return
++      const result = await readTerminals()
++      if (!disposed && result) {
++        const [next, nativeActive] = result
++        setEntries(next)
++        setActive((id) =>
++          next.some((entry) => entry.terminalId === id)
++            ? id
++            : (nativeActive?.terminalId ?? next.at(-1)?.terminalId ?? null)
++        )
++      }
++    }
++    void (async () => {
++      const original = await terminalClient.snapshot(sessionId)
++      const restored = await restoreTerminalViews(sessionId)
++      const saved = restored ?? original?.terminalId
++      if (disposed) return
++      if (saved) {
++        const entries = await terminalClient.list(sessionId)
++        if (entries.some((entry) => entry.terminalId === saved)) {
++          await terminalClient.activate(sessionId, saved)
++          if (!disposed) setActive(saved)
++        }
++      }
++      const entries = await terminalClient.list(sessionId)
++      if (entries.length === 0) {
++        const created = await terminalClient.register({ sessionId, cwd: cwd ?? (await homeDir()) })
++        if (!disposed) setActive(created.terminalId)
++        await rememberTerminalViews(sessionId, created.terminalId)
++      }
++      initialized = true
++      await run()
++    })().catch(report)
++    const timer = setInterval(() => {
++      void run().catch(report)
++    }, 500)
++    return () => {
++      disposed = true
++      clearInterval(timer)
++    }
++  }, [available, sessionId, cwd, readTerminals])
++  const openLink = useCallback(
++    (url: string) => {
++      void host.openLink(sessionId, url).catch(report)
++    },
++    [sessionId]
++  )
++  const current = entries.find((entry) => entry.terminalId === active)
++  const start = async () => {
++    setLoading(true)
++    try {
++      const entry = await terminalClient.register({ sessionId, cwd: cwd ?? (await homeDir()) })
++      setActive(entry.terminalId)
++      await refresh()
++      await rememberTerminalViews(sessionId, entry.terminalId)
++    } catch (error) {
++      report(error)
++    } finally {
++      setLoading(false)
++    }
++  }
++  const select = useCallback(
++    (id: string) => {
++      setActive(id)
++      void terminalClient
++        .activate(sessionId, id)
++        .then(() => rememberTerminalViews(sessionId, id))
++        .catch(report)
++    },
++    [sessionId]
++  )
++  const tabs = useMemo(() => {
++    const state = createTabController({
++      beforeClose: async (tab) => {
++        const entry = entriesRef.current.find((entry) => entry.terminalId === tab.id)
++        if (!entry) throw new Error(`Unknown terminal: ${tab.id}`)
++        lifecycle.closing += 1
++        lifecycle.revision += 1
++        try {
++          await terminalClient.close(entry)
++          return true
++        } finally {
++          lifecycle.closing -= 1
++          lifecycle.revision += 1
++        }
++      }
++    })
++    const close = async (id: string) => {
++      if (!(await state.requestClose(id))) return false
++      const next = state.getSnapshot().activeId
++      setEntries((entries) => entries.filter((entry) => entry.terminalId !== id))
++      setActive(next)
++      if (next) await terminalClient.activate(sessionId, next)
++      await rememberTerminalViews(sessionId, next)
++      return true
++    }
++    const controller: TabController = {
++      ...state,
++      activate(id) {
++        state.activate(id)
++        select(id)
++      },
++      requestClose: close,
++      async requestCloseMany(ids) {
++        for (const id of ids) {
++          if (state.getSnapshot().tabs.some((tab) => tab.id === id) && !(await close(id))) return false
++        }
++        return true
++      }
++    }
++    return { state, controller }
++  }, [sessionId, select, lifecycle])
++  useEffect(() => {
++    const previous = tabs.state.getSnapshot().tabs
++    const order = new Map(previous.map((tab, index) => [tab.id, index]))
++    tabs.state.replace({
++      tabs: entries
++        .map((entry) => ({
++          id: entry.terminalId,
++          title: entry.title,
++          tooltip: entry.cwd,
++          transient: false,
++          dirty: false,
++          closable: entry.interactive
++        }))
++        .sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity)),
++      activeId: active
++    })
++  }, [tabs, entries, active])
++  const rename = async (id: string) => {
++    const entry = entriesRef.current.find((entry) => entry.terminalId === id)
++    if (!entry) throw new Error(`Unknown terminal: ${id}`)
++    const title = await ask({
++      title: t("terminal.rename"),
++      detail: entry.cwd,
++      initial: entry.title,
++      choices: [{ label: t("workspace.save"), value: "save" }]
++    })
++    if (title?.trim() && title.trim() !== entry.title) {
++      await terminalClient.rename(entry, title.trim())
++      await refresh()
++      await rememberTerminalViews(sessionId, id)
++    }
++  }
++  const ownerWindow = host.windowLabel
++  const sourceWindow = current?.viewOwnerWindow ?? current?.ownerWindow
++  const needsTransfer =
++    sourceWindow !== null &&
++    sourceWindow !== undefined &&
++    sourceWindow !== ownerWindow &&
++    transfer?.terminalId !== current?.terminalId
++  if (!available) return null
++  return (
++    <div
++      className="flex h-full min-h-0 flex-col bg-background"
++      data-terminal-workspace
++      onKeyDownCapture={(event) => {
++        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
++          event.preventDefault()
++          event.stopPropagation()
++          if (!searchOpen)
++            searchFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
++          setSearchOpen(true)
++        } else if (event.key === "Escape" && searchOpen) {
++          event.preventDefault()
++          event.stopPropagation()
++          setSearchOpen(false)
++          setSearch("")
++          searchFocus.current?.focus()
++        }
++      }}
++    >
++      <TabStrip
++        controller={tabs.controller}
++        prefix="terminal"
++        labels={{
++          newTab: t("terminal.new"),
++          close: t("terminal.close"),
++          closeOthers: t("workspace.closeOthers"),
++          closeRight: t("workspace.closeRight"),
++          closeSaved: t("workspace.closeSaved"),
++          closeAll: t("workspace.closeAll")
++        }}
++        renderIcon={() => <TerminalIcon className="size-4" />}
++        renderContextMenu={(tab) => (
++          <ContextMenuItem
++            onClick={() => {
++              void rename(tab.id).catch(report)
++            }}
++          >
++            {t("terminal.rename")}
++          </ContextMenuItem>
++        )}
++        newTabAction={{
++          label: t("terminal.new"),
++          onInvoke: () => {
++            if (!loading) void start()
++          }
++        }}
++        trailing={
++          <TabActionButton title={t("terminal.hide")} aria-label={t("terminal.hide")} onClick={onClose}>
++            <XIcon className="size-4" />
++          </TabActionButton>
++        }
++        onError={report}
++      />
++      {searchOpen && (
++        <Input
++          autoFocus
++          className="m-2 h-7 w-auto"
++          value={search}
++          onChange={(event) => setSearch(event.target.value)}
++          aria-label={t("terminal.search")}
++          placeholder={t("terminal.search")}
++        />
++      )}
++      {current ? (
++        <div
++          role="tabpanel"
++          id={`terminal-panel-${current.terminalId}`}
++          aria-labelledby={`terminal-tab-${current.terminalId}`}
++          className="flex min-h-0 flex-1 flex-col"
++        >
++          {current.error && (
++            <div role="alert" className="px-3 text-sm text-destructive">
++              {current.error}
++            </div>
++          )}
++          <div className="m-3 min-h-0 min-w-0 flex-1">
++            <Suspense fallback={null}>
++              {needsTransfer ? (
++                <Button onClick={() => setTransfer({ terminalId: current.terminalId, from: sourceWindow })}>
++                  {t("terminal.moveHere")}
++                </Button>
++              ) : (
++                <TerminalView
++                  client={terminalClient}
++                  snapshot={current}
++                  searchTerm={search}
++                  transferFrom={transfer?.terminalId === current.terminalId ? transfer.from : undefined}
++                  dark={host.dark}
++                  onOpenLink={openLink}
++                  onError={report}
++                />
++              )}
++            </Suspense>
++          </div>
++        </div>
++      ) : (
++        <div className="flex flex-1 items-center justify-center">
++          <Button
++            disabled={loading}
++            onClick={() => {
++              void start()
++            }}
++          >
++            {t("terminal.new")}
++          </Button>
++        </div>
++      )}
++      {dialog}
++    </div>
++  )
++}
++
++export { terminalWorkspaceLocales } from "./workspace-locales"
+diff --git a/packages/terminal/test/setup-dom.ts b/packages/terminal/test/setup-dom.ts
+new file mode 100644
+index 00000000..0bbbec3d
+--- /dev/null
++++ b/packages/terminal/test/setup-dom.ts
+@@ -0,0 +1,2 @@
++import { GlobalRegistrator } from "@happy-dom/global-registrator"
++if (!GlobalRegistrator.isRegistered) GlobalRegistrator.register()

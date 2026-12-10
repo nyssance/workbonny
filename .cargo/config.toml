@@ -1,0 +1,5 @@
+[env]
+MACOSX_DEPLOYMENT_TARGET = { value = "26.0", force = true }
+# Public, prebuilt NY CEF distribution, matching U. Keep codec variants in a separate cache.
+CEF_DOWNLOAD_URL = { value = "https://github.com/nyssance/ny-cef/releases/download/v158.0.25", force = true }
+CEF_PATH = { value = "target/cef-h264-aac", relative = true, force = true }

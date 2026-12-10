@@ -1,0 +1,1646 @@
+diff --git a/packages/chat/src/conversation/conversation-view.tsx b/packages/chat/src/conversation/conversation-view.tsx
+index df628f43..409a968e 100644
+--- a/packages/chat/src/conversation/conversation-view.tsx
++++ b/packages/chat/src/conversation/conversation-view.tsx
+@@ -1,4 +1,5 @@
+-import type { Session } from "@nyssance/codex-acp-v2/client"
++import { codexTurnId } from "@nyssance/codex-acp-v2/client"
++import type { Session, SessionSummary } from "@nyssance/codex-acp-v2/client"
+ import { LockIcon, UnplugIcon } from "lucide-react"
+ import { type ReactNode, type Ref, useMemo, useRef } from "react"
+ 
+@@ -7,16 +8,23 @@ import { Button } from "@/components/ui/button"
+ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
+ 
+ import { useClientState } from "../session-timeline/host"
++import { ChatBranchProvider, ForkProgress, ForkOriginDivider, ForkTurnButton } from "./chat-branches"
+ import { Composer } from "./composer/composer"
+ import { ConversationProvider, report, useConversation } from "./context"
+ import { ConversationBody, type TimelineSlots } from "./conversation-body"
+ import { ConversationSearch } from "./conversation-search"
+ import { DiffModal, openDiffModal } from "./diff-modal"
++import { useReadVisibleSession } from "./use-read-visible-session"
++import { UndoActions } from "./undo-actions"
+ import { SessionActions } from "./session-actions"
+ import type { ConversationClient, ConversationHost } from "./types"
+ 
+ export interface ConversationViewProps {
++  /** Whether the chat pane is visible, including multi-pane canvas layouts. */
++  visible?: boolean
+   session: Session
++  /** Selects a branch or its source after the shared client resolves it. */
++  onSelectSession?: (session: SessionSummary) => void
+   /** The find bar over the timeline (Cmd/Ctrl+F, `host.subscribeSearch`); default on. */
+   search?: boolean
+   client: ConversationClient
+@@ -46,12 +54,23 @@ export interface ConversationViewProps {
+  */
+ export function ConversationView({ host, client, ...props }: ConversationViewProps) {
+   const withDiff = useMemo<ConversationHost>(
+-    () => (host.openDiff ? host : { ...host, openDiff: openDiffModal }),
+-    [host]
++    () => ({
++      ...host,
++      openDiff: host.openDiff ?? openDiffModal,
++      EditedFilesActions: host.EditedFilesActions ?? (host.applyFilePatches
++        ? ({ items }) => <UndoActions sessionId={props.session.id} items={items} />
++        : undefined)
++    }),
++    [host, props.session.id]
+   )
++  const onSelectSession = props.onSelectSession ?? (host.openSession
++    ? (row: SessionSummary) => host.openSession!(row.sessionId, row.title ?? row.sessionId)
++    : undefined)
+   return (
+     <ConversationProvider host={withDiff} client={client}>
+-      <Conversation {...props} />
++      <ChatBranchProvider session={props.session} onSelect={onSelectSession}>
++        <Conversation {...props} onSelectSession={onSelectSession} />
++      </ChatBranchProvider>
+       {!host.openDiff && <DiffModal />}
+     </ConversationProvider>
+   )
+@@ -59,6 +78,8 @@ export function ConversationView({ host, client, ...props }: ConversationViewPro
+ 
+ function Conversation({
+   session,
++  visible = true,
++  onSelectSession,
+   header,
+   overlay,
+   timeline,
+@@ -71,6 +92,7 @@ function Conversation({
+   search = true
+ }: Omit<ConversationViewProps, "host" | "client">) {
+   const { host, client } = useConversation()
++  useReadVisibleSession(session.id, visible)
+   // The find bar needs the root element; the host's ref, callback or object, still receives it.
+   const root = useRef<HTMLDivElement | null>(null)
+   const setRoot = (node: HTMLDivElement | null) => {
+@@ -86,6 +108,7 @@ function Conversation({
+   return (
+     <div data-chat-drop-zone ref={setRoot} className="flex h-full min-h-0 flex-col">
+       {header}
++      <ForkProgress />
+       <div className="relative flex min-h-0 flex-1 flex-col" data-chat-content>
+         {search && !draft && <ConversationSearch sessionId={session.id} rootRef={root} />}
+         {overlay}
+@@ -113,7 +136,12 @@ function Conversation({
+             </Empty>
+           ))
+         ) : (
+-          <ConversationBody session={session} timeline={timeline} />
++          <ConversationBody session={session} timeline={onSelectSession ? {
++            leading: <ForkOriginDivider />,
++            afterTurn: turn => <ForkOriginDivider turn={turn} />,
++            answerActions: turn => <ForkTurnButton turnId={codexTurnId(turn.final.at(-1)?._meta)} />,
++            ...timeline
++          } : timeline} />
+         )}
+         <SessionActions sessionId={session.id} />
+         {recovery ??
+@@ -142,7 +170,7 @@ function Conversation({
+                   >
+                     {t(session.restoring ? "conversation.restoring" : "conversation.readOnlyRetry")}
+                   </Button>
+-                  {readOnlyActions}
++                  {readOnlyActions ?? (onSelectSession && <ForkTurnButton turnId={codexTurnId(session.items.at(-1)?._meta)} labelled />)}
+                 </div>
+               </Alert>
+             </div>
+diff --git a/packages/chat/src/conversation/conversation.ts b/packages/chat/src/conversation/conversation.ts
+index 015144df..9215ac91 100644
+--- a/packages/chat/src/conversation/conversation.ts
++++ b/packages/chat/src/conversation/conversation.ts
+@@ -50,3 +50,9 @@ export { type ConfigChange, currentName, flattenSelectOptions, selectOption } fr
+ export { limitWindowLabel, UsageMeter } from "./composer/usage-meter"
+ export { useComposerPrediction } from "./composer/prediction"
+ export { ConnectionNotice, type ConnectionNoticeProps } from "./connection-notice"
++
++export { ChatBranchProvider, ForkOriginDivider, ForkProgress, ForkTurnButton } from "./chat-branches"
++
++export { UndoActions } from "./undo-actions"
++export { filePatches, updateUndone, type FilePatch, type PatchResult } from "./undo"
++export { useReadVisibleSession } from "./use-read-visible-session"
+diff --git a/packages/chat/src/conversation/types.ts b/packages/chat/src/conversation/types.ts
+index 323f1939..201a2ea7 100644
+--- a/packages/chat/src/conversation/types.ts
++++ b/packages/chat/src/conversation/types.ts
+@@ -4,7 +4,8 @@ import type {
+   FuzzyFileSearchResponse,
+   ProjectContext,
+   RateLimitSnapshot,
+-  Session
++  Session,
++  SessionSummary
+ } from "@nyssance/codex-acp-v2/client"
+ 
+ import type { SessionTimelineClient, SessionTimelineHost } from "../session-timeline/types"
+@@ -14,6 +15,19 @@ export type ReportedError = Error & { description?: string }
+ 
+ /** The application behind a conversation: the timeline host plus what the composer and requests need. */
+ export interface ConversationHost extends SessionTimelineHost {
++  /** Runtime acknowledgement names the completion version actually shown. */
++  acknowledgeRead?: (sessionId: string, version: number) => Promise<void>
++  /** Window ownership stays in the host; browser and desktop hosts may provide their own focus source. */
++  windowFocus?: {
++    current: () => Promise<boolean>
++    subscribe: (listener: (focused: boolean) => void) => Promise<() => void>
++  }
++  /** Applies ordered ACP file patches through the workspace filesystem owner. */
++  applyFilePatches?: (request: {
++    root: string
++    patches: import("./undo").FilePatch[]
++    reverse: boolean
++  }) => Promise<import("./undo").PatchResult>
+   /**
+    * Writes a long paste to a file and returns its path; the composer then attaches the file
+    * instead of pasting the text. Without it long pastes stay in the input.
+@@ -46,6 +60,9 @@ export interface ConversationHost extends SessionTimelineHost {
+ 
+ /** The client a conversation reads and drives; `CodexClient` from `@nyssance/codex-acp-v2/client` satisfies it. */
+ export interface ConversationClient extends SessionTimelineClient {
++  fork?(id: string, cwd: string, turnId?: string): Promise<string>
++  canForkAfterTurn?(id: string, turnId: string): boolean
++  readSessionSummary?(id: string): Promise<SessionSummary | null>
+   installedApps?(params?: { threadId?: string | null; forceRefresh?: boolean }): Promise<{
+     apps: {
+       id: string
+diff --git a/packages/chat/src/locales.ts b/packages/chat/src/locales.ts
+index d85d60fa..09c5cb8c 100644
+--- a/packages/chat/src/locales.ts
++++ b/packages/chat/src/locales.ts
+@@ -1,5 +1,7 @@
+ // Existing Desktop translations for the shared Codex presentation. No i18n runtime is required.
+ 
++import { undoLocales } from "./conversation/undo-locales"
++import { branchLocales } from "./conversation/branch-locales"
+ import { collectionLocales } from "./collections/locales"
+ import { pluginsLocales } from "./plugins/locales"
+ import { sessionListLocales } from "./session-list/locales"
+@@ -179,6 +181,8 @@ export const chatLocales = {
+       noModelsAvailable: "لا توجد نماذج متاحة"
+     },
+     conversation: {
++      branches: branchLocales["ar"],
++      undo: undoLocales["ar"],
+       search: {
+         label: "البحث في الدردشة",
+         placeholder: "البحث في الدردشة",
+@@ -413,6 +417,8 @@ export const chatLocales = {
+       noModelsAvailable: "Keine Modelle verfügbar"
+     },
+     conversation: {
++      branches: branchLocales["de"],
++      undo: undoLocales["de"],
+       search: {
+         label: "Im Chat suchen",
+         placeholder: "Im Chat suchen",
+@@ -830,6 +836,8 @@ export const chatLocales = {
+       noModelsAvailable: "No models available"
+     },
+     conversation: {
++      branches: branchLocales["en"],
++      undo: undoLocales["en"],
+       search: { label: "Find in chat", placeholder: "Find in chat", previous: "Previous match", next: "Next match" },
+       draft: {
+         selectProject: "Select project",
+@@ -1133,6 +1141,8 @@ export const chatLocales = {
+       noModelsAvailable: "No hay modelos disponibles"
+     },
+     conversation: {
++      branches: branchLocales["es"],
++      undo: undoLocales["es"],
+       search: {
+         label: "Buscar en el chat",
+         placeholder: "Buscar en el chat",
+@@ -1329,6 +1339,8 @@ export const chatLocales = {
+       noModelsAvailable: "Aucun modèle disponible"
+     },
+     conversation: {
++      branches: branchLocales["fr"],
++      undo: undoLocales["fr"],
+       search: {
+         label: "Rechercher dans la discussion",
+         placeholder: "Rechercher dans la discussion",
+@@ -1525,6 +1537,8 @@ export const chatLocales = {
+       noModelsAvailable: "कोई मॉडल उपलब्ध नहीं"
+     },
+     conversation: {
++      branches: branchLocales["hi"],
++      undo: undoLocales["hi"],
+       search: { label: "चैट में खोजें", placeholder: "चैट में खोजें", previous: "पिछला मिलान", next: "अगला मिलान" },
+       draft: {
+         selectProject: "प्रोजेक्ट चुनें",
+@@ -1711,6 +1725,8 @@ export const chatLocales = {
+       noModelsAvailable: "Tidak ada model tersedia"
+     },
+     conversation: {
++      branches: branchLocales["id"],
++      undo: undoLocales["id"],
+       search: {
+         label: "Cari di obrolan",
+         placeholder: "Cari di obrolan",
+@@ -1894,6 +1910,8 @@ export const chatLocales = {
+       noModelsAvailable: "Nessun modello disponibile"
+     },
+     conversation: {
++      branches: branchLocales["it"],
++      undo: undoLocales["it"],
+       search: {
+         label: "Cerca nella chat",
+         placeholder: "Cerca nella chat",
+@@ -2088,6 +2106,8 @@ export const chatLocales = {
+       noModelsAvailable: "利用可能なモデルがありません"
+     },
+     conversation: {
++      branches: branchLocales["ja"],
++      undo: undoLocales["ja"],
+       search: { label: "チャット内を検索", placeholder: "チャット内を検索", previous: "前の一致", next: "次の一致" },
+       draft: {
+         selectProject: "プロジェクトを選択",
+@@ -2275,6 +2295,8 @@ export const chatLocales = {
+       noModelsAvailable: "사용 가능한 모델이 없습니다"
+     },
+     conversation: {
++      branches: branchLocales["ko"],
++      undo: undoLocales["ko"],
+       search: { label: "채팅에서 찾기", placeholder: "채팅에서 찾기", previous: "이전 일치", next: "다음 일치" },
+       draft: { selectProject: "프로젝트 선택", newProject: "새 프로젝트", workOutsideProject: "프로젝트 없이 작업" },
+       welcomeTitle: "무엇을 만들고 싶으신가요?",
+@@ -2457,6 +2479,8 @@ export const chatLocales = {
+       noModelsAvailable: "Nenhum modelo disponível"
+     },
+     conversation: {
++      branches: branchLocales["pt-BR"],
++      undo: undoLocales["pt-BR"],
+       search: {
+         label: "Buscar no chat",
+         placeholder: "Buscar no chat",
+@@ -2652,6 +2676,8 @@ export const chatLocales = {
+       noModelsAvailable: "Нет доступных моделей"
+     },
+     conversation: {
++      branches: branchLocales["ru"],
++      undo: undoLocales["ru"],
+       search: {
+         label: "Поиск в чате",
+         placeholder: "Поиск в чате",
+@@ -3069,6 +3095,8 @@ export const chatLocales = {
+       noModelsAvailable: "暂无可用模型"
+     },
+     conversation: {
++      branches: branchLocales["zh-CN"],
++      undo: undoLocales["zh-CN"],
+       search: { label: "在聊天中查找", placeholder: "在聊天中查找", previous: "上一个", next: "下一个" },
+       draft: { selectProject: "选择项目", newProject: "新建项目", workOutsideProject: "不在项目中工作" },
+       changedLines: "改动行数",
+diff --git a/packages/chat/src/conversation/__tests__/chat-branches.test.tsx b/packages/chat/src/conversation/__tests__/chat-branches.test.tsx
+new file mode 100644
+index 00000000..b48eb78f
+--- /dev/null
++++ b/packages/chat/src/conversation/__tests__/chat-branches.test.tsx
+@@ -0,0 +1,279 @@
++import { applyUpdate, createSession } from "@nyssance/codex-acp-v2/client"
++import { fireEvent, render as renderView, waitFor } from "@testing-library/react"
++import { act, type ReactNode } from "react"
++import { afterEach, expect, test, spyOn } from "bun:test"
++const vi = { spyOn }
++
++import type { SessionSummary } from "@nyssance/codex-acp-v2/client"
++import { conversationClient, conversationHost } from "./harness"
++import { ConversationProvider } from "../context"
++import { installDom } from "../../codex/__tests__/dom-environment"
++import "../../session-timeline/__tests__/jest-dom"
++installDom()
++const errors = { report: (_error: unknown) => {} }
++const host = conversationHost({ reportError: error => errors.report(error) })
++const client = Object.assign(conversationClient(), {
++  fork: async (_id: string, _cwd: string, _turnId?: string) => "child",
++  readSessionSummary: async (_id: string): Promise<SessionSummary | null> => null,
++  canForkAfterTurn: (_id: string, _turnId: string): boolean => true
++})
++const render = (children: ReactNode) => renderView(children, {
++  wrapper: ({ children }) => <ConversationProvider client={client} host={host}>{children}</ConversationProvider>
++})
++
++import { ChatBranchProvider, ForkOriginDivider, ForkProgress, ForkTurnButton } from "../chat-branches"
++
++const initial = client.state
++const mounted: Array<ReturnType<typeof render>> = []
++const restores: Array<() => void> = []
++afterEach(async () => {
++  await act(() => {
++    return Promise.try(() => {
++      for (const view of mounted.splice(0)) view.unmount()
++      for (const restore of restores.splice(0)) restore()
++      client.store.setState(initial, true)
++    })
++  })
++})
++const source = { ...createSession("source", "/project"), attached: true }
++const forked: SessionSummary = {
++  sessionId: "child",
++  cwd: "/project",
++  title: "New branch",
++  archived: false,
++  updatedAt: null
++}
++function setup(select: (sessionRow: SessionSummary) => void, forkable = true) {
++  // The agent announced a cursor after the turn, or it did not.
++  const cursor = vi.spyOn(client, "canForkAfterTurn").mockReturnValue(forkable)
++  restores.push(() => cursor.mockRestore())
++  client.store.setState({
++    connection: "ready",
++    agent: {
++      info: { name: "test", version: "1" },
++      protocolVersion: 2,
++      capabilities: { session: { fork: {} }, _meta: { codex: { forkAtTurn: true, sessionLineage: true } } }
++    }
++  })
++  const view = render(
++    <ChatBranchProvider session={source} onSelect={select}>
++      <ForkProgress />
++      <ForkTurnButton turnId="real-turn" />
++      <ForkOriginDivider />
++    </ChatBranchProvider>
++  )
++  mounted.push(view)
++  return view
++}
++
++test("a completed reply forks its explicit turn once and navigates to the returned session", async () => {
++  let finish!: (id: string) => void
++  const call = vi.spyOn(client, "fork").mockImplementation(
++    () =>
++      new Promise((resolve) => {
++        finish = resolve
++      })
++  )
++  restores.push(() => call.mockRestore())
++  const selected: SessionSummary[] = []
++  const view = setup((sessionRow) => selected.push(sessionRow))
++  const button = view.getByRole("button", { name: "Create chat branch" })
++  expect(button.classList.contains("codex-message-action")).toBe(true)
++  expect(view.queryByRole("button", { name: "Chat branches" })).toBeNull()
++  await act(() => {
++    return Promise.try(() => {
++      fireEvent.click(button)
++    })
++  })
++  await act(() => {
++    return Promise.try(() => {
++      fireEvent.click(button)
++    })
++  })
++  expect(call).toHaveBeenCalledTimes(1)
++  expect(call).toHaveBeenCalledWith("source", "/project", "real-turn")
++  expect(selected).toEqual([])
++  expect(view.getByRole("status")).toHaveTextContent("Creating chat branch…")
++  client.store.setState({ sessionList: [forked] })
++  await act(() => {
++    return Promise.try(() => {
++      finish("child")
++    })
++  })
++  await waitFor(() => expect(selected).toEqual([forked]))
++  expect(view.queryByRole("status")).toBeNull()
++})
++
++test("a turn without a cursor after it offers no branch", () => {
++  const view = setup(() => {}, false)
++  expect(view.queryByRole("button", { name: "Create chat branch" })).toBeNull()
++  expect(client.canForkAfterTurn).toHaveBeenCalledWith("source", "real-turn")
++})
++
++test("a fork failure keeps the current chat and allows retry", async () => {
++  const call = vi.spyOn(client, "fork").mockRejectedValue(new Error("Cannot fork this turn"))
++  const error = vi.spyOn(errors, "report").mockImplementation(() => {})
++  restores.push(
++    () => call.mockRestore(),
++    () => error.mockRestore()
++  )
++  const selected: SessionSummary[] = []
++  const view = setup((sessionRow) => selected.push(sessionRow))
++  await act(() => {
++    return Promise.try(() => {
++      fireEvent.click(view.getByRole("button", { name: "Create chat branch" }))
++    })
++  })
++  await waitFor(() => expect(error).toHaveBeenCalledWith(expect.objectContaining({ message: "Cannot fork this turn" })))
++  expect(selected).toEqual([])
++  expect(view.queryByRole("status")).toBeNull()
++  await waitFor(() =>
++    expect((view.getByRole("button", { name: "Create chat branch" }) as HTMLButtonElement).disabled).toBe(false)
++  )
++})
++
++test("a late fork cannot navigate after its source view is unmounted", async () => {
++  let finish!: (id: string) => void
++  const call = vi.spyOn(client, "fork").mockImplementation(
++    () =>
++      new Promise((resolve) => {
++        finish = resolve
++      })
++  )
++  restores.push(() => call.mockRestore())
++  const selected: SessionSummary[] = []
++  const view = setup((sessionRow) => selected.push(sessionRow))
++  await act(() => {
++    return Promise.try(() => {
++      fireEvent.click(view.getByRole("button", { name: "Create chat branch" }))
++    })
++  })
++  view.unmount()
++  client.store.setState({ sessionList: [forked] })
++  await act(() => {
++    return Promise.try(() => {
++      finish("child")
++    })
++  })
++  await new Promise((resolve) => setTimeout(resolve, 0))
++  expect(selected).toEqual([])
++})
++
++test("the inherited-history divider returns to the exact parent and stays before child turns", async () => {
++  const read = vi.spyOn(client, "readSessionSummary").mockResolvedValue({
++    ...forked,
++    sessionId: "parent",
++    title: "Original"
++  })
++  restores.push(() => read.mockRestore())
++  client.store.setState({ forkOrigins: { source: { sourceId: "parent", boundaryTurnId: "boundary" } } })
++  const selected: SessionSummary[] = []
++  let view!: ReturnType<typeof setup>
++  await act(() => {
++    return Promise.try(() => {
++      view = setup((sessionRow) => selected.push(sessionRow))
++    })
++  })
++  const { groupTurns } = await import("../../session-timeline/turns")
++  const session = {
++    ...source,
++    items: [
++      {
++        kind: "assistant" as const,
++        id: "answer",
++        content: [{ type: "text" as const, text: "Kept" }],
++        _meta: { codex: { turnId: "boundary" } },
++        at: 1,
++        echo: null,
++        replayed: true
++      }
++    ]
++  }
++  const turn = groupTurns(session)[0]
++  await act(() => {
++    return Promise.try(() => {
++      view.rerender(
++        <ChatBranchProvider session={session} onSelect={(sessionRow) => selected.push(sessionRow)}>
++          <ForkOriginDivider turn={turn} />
++          <ForkOriginDivider turn={{ ...turn, items: [] }} />
++        </ChatBranchProvider>
++      )
++    })
++  })
++  expect(read).not.toHaveBeenCalled()
++  const button = view.getByRole("button", { name: "Continue from original chat" })
++  expect(view.queryByText("Original")).toBeNull()
++  expect(view.container.querySelectorAll("[data-fork-origin]").length).toBe(1)
++  await act(() => {
++    return Promise.try(() => {
++      fireEvent.click(button)
++    })
++  })
++  expect(read).toHaveBeenCalledWith("parent")
++  expect(selected[0]?.sessionId).toBe("parent")
++  await act(() => {
++    return Promise.try(() => {
++      client.store.setState({ forkOrigins: { source: { sourceId: "parent", boundaryTurnId: null } } })
++      view.rerender(
++        <ChatBranchProvider session={source} onSelect={() => {}}>
++          <ForkOriginDivider />
++          <ForkOriginDivider turn={{ ...turn, items: [{ ...turn.items[0], _meta: null }] }} />
++        </ChatBranchProvider>
++      )
++    })
++  })
++  expect(view.container.querySelectorAll("[data-fork-origin]").length).toBe(1)
++})
++
++test("turn forks stay hidden when the adapter has no turn boundary support", async () => {
++  const view = setup(() => {})
++  await act(() => {
++    return Promise.try(() => {
++      client.store.setState({
++        agent: { info: { name: "test", version: "1" }, protocolVersion: 2, capabilities: { session: { fork: {} } } }
++      })
++    })
++  })
++  view.rerender(
++    <ChatBranchProvider session={source} onSelect={() => {}}>
++      <ForkTurnButton turnId="real-turn" />
++    </ChatBranchProvider>
++  )
++  expect(view.queryByRole("button", { name: "Create chat branch" })).toBeNull()
++})
++
++test("several user messages in one native turn place the origin only after its last UI batch", async () => {
++  const { groupTurns } = await import("../../session-timeline/turns")
++  let session = { ...source, restoring: true }
++  for (const [index, turnId] of ["boundary", "boundary", "child"].entries()) {
++    session = applyUpdate(session, {
++      sessionUpdate: "user_message",
++      messageId: `u${index}`,
++      content: [{ type: "text", text: "prompt" }],
++      _meta: { codex: { turnId } }
++    })
++    session = applyUpdate(session, {
++      sessionUpdate: "agent_message",
++      messageId: `a${index}`,
++      content: [{ type: "text", text: "answer" }],
++      _meta: { codex: { turnId } }
++    })
++  }
++  client.store.setState({ forkOrigins: { source: { sourceId: "parent", boundaryTurnId: "boundary" } } })
++  const turns = groupTurns(session)
++  const view = render(
++    <ChatBranchProvider session={session} onSelect={() => {}}>
++      <ForkOriginDivider />
++      {turns.map((turn) => (
++        <div key={turn.key} data-batch={turn.key}>
++          <ForkOriginDivider turn={turn} />
++        </div>
++      ))}
++    </ChatBranchProvider>
++  )
++  mounted.push(view)
++  expect(view.container.querySelectorAll("[data-fork-origin]")).toHaveLength(1)
++  expect(view.container.querySelector("[data-fork-origin]")?.parentElement?.getAttribute("data-batch")).toBe(
++    turns[1].key
++  )
++})
+diff --git a/packages/chat/src/conversation/__tests__/undo.test.tsx b/packages/chat/src/conversation/__tests__/undo.test.tsx
+new file mode 100644
+index 00000000..92e732c0
+--- /dev/null
++++ b/packages/chat/src/conversation/__tests__/undo.test.tsx
+@@ -0,0 +1,237 @@
++import type { Session, ToolItem } from "@nyssance/codex-acp-v2/client"
++import { createSession, isDiffEntry } from "@nyssance/codex-acp-v2/client"
++import { act, fireEvent, render as renderView, screen, waitFor } from "@testing-library/react"
++import { afterEach, beforeEach, expect, test, mock } from "bun:test"
++import type { ReactNode } from "react"
++import { conversationClient, conversationHost } from "./harness"
++import { ConversationProvider } from "../context"
++import { ConversationView } from "../conversation-view"
++import type { PatchResult } from "../undo"
++import { filePatches, updateUndone } from "../undo"
++import { UndoActions } from "../undo-actions"
++import { installDom } from "../../codex/__tests__/dom-environment"
++import "../../session-timeline/__tests__/jest-dom"
++installDom()
++const invoke = mock<(...args: unknown[]) => Promise<PatchResult>>()
++const vi = { mocked: <T,>(value: T) => value }
++const client = conversationClient()
++const host = conversationHost({ applyFilePatches: request => invoke("plugin:alwith-fs|workspace_apply_patches", request) })
++const views: ReturnType<typeof renderView>[] = []
++const render = (children: ReactNode) => {
++  const view = renderView(children, { wrapper: ({ children }) => <ConversationProvider host={host} client={client}>{children}</ConversationProvider> })
++  views.push(view)
++  return view
++}
++beforeEach(() => invoke.mockReset())
++const original = client.state
++let sequence = 0
++function item(id: string, path = "/project/a"): ToolItem {
++  return {
++    kind: "tool",
++    id,
++    at: 1,
++    endedAt: 2,
++    replayed: false,
++    _meta: null,
++    name: "apply_patch",
++    title: "Edit",
++    toolKind: "edit",
++    status: "completed",
++    locations: [],
++    rawInput: null,
++    rawOutput: null,
++    content: [
++      {
++        type: "diff",
++        changes: [{ operation: "modify", path }],
++        patch: {
++          format: "git_patch",
++          text: "--- a\n+++ a\n@@ -1 +1 @@\n-old\n+new\n"
++        }
++      }
++    ]
++  }
++}
++function mount(items: ToolItem[]) {
++  const id = `undo-test-${++sequence}`
++  client.store.setState({
++    sessions: {
++      ...client.state.sessions,
++      [id]: { ...createSession(id, "/project"), attached: true }
++    }
++  })
++  return { id, view: render(<UndoActions sessionId={id} items={items} />) }
++}
++afterEach(() => {
++  views.splice(0).forEach(view => view.unmount())
++  client.store.setState(original, true)
++})
++
++test("collects repeated edits in order and refuses incomplete or failed change data", () => {
++  const items = [item("a"), item("b")]
++  expect(filePatches(items)).toHaveLength(2)
++  expect(() => filePatches([{ ...items[0], status: "failed" }])).toThrow()
++  const missing = item("missing")
++  const entry = missing.content[0]
++  if (isDiffEntry(entry)) delete entry.patch
++  expect(() => filePatches([missing])).toThrow()
++  expect(() => filePatches([])).toThrow()
++  expect<readonly (boolean | undefined)[]>(updateUndone([], [1, 4], { applied: [1], failed: { index: 0, message: "conflict" } }, true)).toEqual([
++    undefined,
++    undefined,
++    undefined,
++    undefined,
++    true
++  ])
++})
++
++test("undo and reapply use the originating session, survive remounts and block repeated clicks", async () => {
++  let complete!: (result: PatchResult) => void
++  vi.mocked(invoke).mockImplementation(
++    () =>
++      new Promise((resolve) => {
++        complete = resolve
++      })
++  )
++  const items = [item("single")]
++  const { id, view } = mount(items)
++  fireEvent.click(screen.getByRole("button", { name: "Undo" }))
++  expect(screen.getByRole("button", { name: "Working…" })).toBeDisabled()
++  fireEvent.click(screen.getByRole("button", { name: "Working…" }))
++  expect(invoke).toHaveBeenCalledTimes(1)
++  expect(invoke).toHaveBeenCalledWith(
++    "plugin:alwith-fs|workspace_apply_patches",
++    expect.objectContaining({ root: "/project", reverse: true })
++  )
++  view.unmount()
++  await act(() => Promise.resolve(complete({ applied: [0], failed: null })))
++  render(<UndoActions sessionId={id} items={items} />)
++  expect(screen.queryByRole("button", { name: "Undo" })).toBeNull()
++  fireEvent.click(screen.getByRole("button", { name: "Reapply" }))
++  expect(invoke).toHaveBeenLastCalledWith(
++    "plugin:alwith-fs|workspace_apply_patches",
++    expect.objectContaining({ reverse: false })
++  )
++  await act(() => Promise.resolve(complete({ applied: [0], failed: null })))
++  expect(screen.getByRole("button", { name: "Undo" })).toBeEnabled()
++})
++
++test("partial failure retries only remaining patches and can reapply the successful subset", async () => {
++  vi.mocked(invoke).mockResolvedValue({
++    applied: [1],
++    failed: { index: 0, message: "user edit conflicts" }
++  })
++  mount([item("first"), item("second", "/project/b")])
++  fireEvent.click(screen.getByRole("button", { name: "Undo" }))
++  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("user edit conflicts"))
++  expect(screen.getByRole("button", { name: "Reapply" })).toBeEnabled()
++  vi.mocked(invoke).mockResolvedValue({ applied: [0], failed: null })
++  fireEvent.click(screen.getByRole("button", { name: "Undo" }))
++  await waitFor(() => expect(screen.queryByRole("button", { name: "Undo" })).toBeNull())
++  const args = vi.mocked(invoke).mock.calls.at(-1)?.[1] as {
++    patches: unknown[]
++  }
++  expect(args.patches).toHaveLength(1)
++})
++
++test("running or read-only sessions and missing patches disable mutation", () => {
++  const { id } = mount([item("blocked")])
++  act(() =>
++    client.store.setState({
++      sessions: {
++        ...client.state.sessions,
++        [id]: { ...client.state.sessions[id], state: "running" }
++      }
++    })
++  )
++  expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled()
++  act(() =>
++    client.store.setState({
++      sessions: {
++        ...client.state.sessions,
++        [id]: { ...client.state.sessions[id], state: "idle", readOnly: true }
++      }
++    })
++  )
++  expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled()
++})
++
++test("reapply after partial undo touches only confirmed reverted batches", async () => {
++  vi.mocked(invoke).mockResolvedValue({
++    applied: [1],
++    failed: { index: 0, message: "conflict" }
++  })
++  mount([item("partial-a"), item("partial-b", "/project/b")])
++  fireEvent.click(screen.getByRole("button", { name: "Undo" }))
++  await waitFor(() => expect(screen.getByRole("button", { name: "Reapply" })).toBeEnabled())
++  vi.mocked(invoke).mockResolvedValue({ applied: [0], failed: null })
++  fireEvent.click(screen.getByRole("button", { name: "Reapply" }))
++  await waitFor(() => expect(screen.queryByRole("button", { name: "Reapply" })).toBeNull())
++  const args = vi.mocked(invoke).mock.calls.at(-1)?.[1] as {
++    patches: { newPath: string }[]
++    reverse: boolean
++  }
++  expect(args.reverse).toBe(false)
++  expect(args.patches.map((patch) => patch.newPath)).toEqual(["/project/b"])
++})
++
++test.each([new Error("Git is unavailable"), { code: "failed", message: "Git is unavailable" }])(
++  "transport failures keep the previous action state and allow retry: %j",
++  async (error) => {
++    vi.mocked(invoke).mockRejectedValue(error)
++    mount([item("transport")])
++    fireEvent.click(screen.getByRole("button", { name: "Undo" }))
++    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Git is unavailable"))
++    expect(screen.getByRole("button", { name: "Undo" })).toBeEnabled()
++    expect(screen.queryByRole("button", { name: "Reapply" })).toBeNull()
++  }
++)
++
++test("rejects mutation when the session disappears and keeps other cards independent", async () => {
++  vi.mocked(invoke).mockResolvedValue({ applied: [0], failed: null })
++  const { id } = mount([item("session-one")])
++  const other = mount([item("session-two")])
++  act(() => {
++    const sessions = { ...client.state.sessions }
++    delete sessions[id]
++    client.store.setState({ sessions })
++  })
++  const buttons = screen.getAllByRole("button", { name: "Undo" })
++  expect(buttons[0]).toBeDisabled()
++  expect(buttons[1]).toBeEnabled()
++  fireEvent.click(buttons[1])
++  await waitFor(() => expect(screen.getByRole("button", { name: "Reapply" })).toBeEnabled())
++  expect(client.state.sessions[other.id]).toBeDefined()
++})
++
++test("the completed turn's real edited-files card mounts Undo through the shared timeline", async () => {
++  const id = `undo-stream-${++sequence}`
++  const session: Session = {
++    ...createSession(id, "/project"),
++    attached: true,
++    items: [
++      {
++        kind: "user" as const,
++        id: "user",
++        at: 1,
++        replayed: false,
++        echo: null,
++        _meta: null,
++        content: [{ type: "text" as const, text: "Edit the file" }]
++      },
++      item("stream-edit"),
++      {
++        kind: "assistant" as const,
++        echo: null,
++        id: "answer",
++        at: 3,
++        replayed: false,
++        _meta: null,
++        content: [{ type: "text" as const, text: "Done" }]
++      }
++    ]
++  }
++  client.store.setState({ sessions: { ...client.state.sessions, [id]: session } })
++  render(<ConversationView session={session} host={host} client={client} search={false} />)
++  expect(await screen.findByRole("button", { name: "Undo" })).toBeEnabled()
++})
+diff --git a/packages/chat/src/conversation/__tests__/use-read-visible-session.test.tsx b/packages/chat/src/conversation/__tests__/use-read-visible-session.test.tsx
+new file mode 100644
+index 00000000..aaa014fd
+--- /dev/null
++++ b/packages/chat/src/conversation/__tests__/use-read-visible-session.test.tsx
+@@ -0,0 +1,134 @@
++import type { SessionRunState } from "@alwith/api"
++import { applyUpdate, createSession } from "@nyssance/codex-acp-v2/client"
++import { act, renderHook } from "@testing-library/react"
++import { beforeEach, afterEach, expect, test, mock } from "bun:test"
++import { installDom } from "../../codex/__tests__/dom-environment"
++import { conversationClient, conversationHost, inConversation } from "./harness"
++import { useReadVisibleSession } from "../use-read-visible-session"
++installDom()
++const client = conversationClient()
++const original = client.state
++let runtime: {marked: string[]; markedVersions: number[]}
++let focusChanged: (value: boolean) => void = () => {}
++const acknowledge = mock(async (id: string, version: number) => {
++  runtime.marked.push(id); runtime.markedVersions.push(version)
++})
++const errors = mock((_error: unknown) => {})
++const host = conversationHost({
++  acknowledgeRead: acknowledge,
++  reportError: errors,
++  windowFocus: {
++    current: async () => true,
++    subscribe: async listener => { focusChanged = listener; return () => { focusChanged = () => {} } }
++  }
++})
++const cleanups: (() => void)[] = []
++function renderVisibleHook<P>(hook: (props: P) => void, options?: {initialProps: P}) {
++  const view = renderHook(hook, { ...options, wrapper: ({children}) => inConversation(children, host, client) })
++  cleanups.push(view.unmount)
++  return view
++}
++function applyRunStates(runs: SessionRunState[]) {
++  client.store.setState({runStates: {...client.state.runStates, ...Object.fromEntries(runs.map(run => [run.sessionId,run]))}})
++}
++type VisibleSession = { sessionId: string | null; visible: boolean }
++beforeEach(() => {
++  runtime = {marked: [], markedVersions: []}
++  acknowledge.mockClear(); errors.mockClear()
++  client.store.setState({sessions: Object.fromEntries(["selected","first","second","running","action"].map(id => [id, {
++    ...applyUpdate(createSession(id,"/tmp"), {sessionUpdate:"agent_message", messageId:"reply", content:[{type:"text",text:"Visible response"}]}), attached:true
++  }]))})
++})
++afterEach(() => { cleanups.splice(0).forEach(stop => stop()); client.store.setState(original,true) })
++function runState(sessionId: string, state: SessionRunState["state"]): SessionRunState {
++  return {
++    sessionId,
++    state,
++    reusableDraft: false,
++    owner: "",
++    cwd: "/tmp",
++    title: "",
++    since: 0,
++    tasks: [],
++    listeningPorts: [],
++    executionId: null,
++    executionRole: null,
++    lastActivityAt: 0,
++    version: 1,
++    interruption: null
++  }
++}
++
++test("done arriving while the chat is offscreen is read only after returning to that chat", async () => {
++  applyRunStates([runState("selected", "running")])
++  const view = renderVisibleHook(({ visible }) => useReadVisibleSession("selected", visible), {
++    initialProps: { visible: false }
++  })
++  await act(() => Promise.try(() => applyRunStates([runState("selected", "done")])))
++  expect(runtime.marked).toEqual([])
++  expect(client.state.runStates.selected?.state).toBe("done")
++  await act(() => Promise.try(() => view.rerender({ visible: true })))
++  expect(runtime.marked).toEqual(["selected"])
++})
++
++test("drafts, running chats and action requests are never marked read; routing uses the explicit selected id", async () => {
++  applyRunStates([
++    runState("first", "done"),
++    runState("second", "done"),
++    runState("running", "running"),
++    runState("action", "requires_action")
++  ])
++  const initialProps: VisibleSession = { sessionId: null, visible: true }
++  const view = renderVisibleHook(({ sessionId, visible }: VisibleSession) => useReadVisibleSession(sessionId ?? "", visible), {
++    initialProps
++  })
++  await act(() => Promise.try(() => view.rerender({ sessionId: "running", visible: true })))
++  await act(() => Promise.try(() => view.rerender({ sessionId: "action", visible: true })))
++  await act(() => Promise.try(() => view.rerender({ sessionId: "first", visible: false })))
++  expect(runtime.marked).toEqual([])
++  await act(() => Promise.try(() => view.rerender({ sessionId: "second", visible: true })))
++  expect(runtime.marked).toEqual(["second"])
++})
++
++test("an unread session stays unread while replaying and becomes readable only after its content is attached", async () => {
++  const loaded = client.state.sessions.selected
++  client.store.setState({ sessions: { selected: { ...loaded, restoring: true, attached: false } } })
++  applyRunStates([runState("selected", "done")])
++  renderVisibleHook(() => useReadVisibleSession("selected", true))
++  expect(runtime.marked).toEqual([])
++  expect(client.state.runStates.selected?.state).toBe("done")
++  await act(() =>
++    Promise.try(() =>
++      client.store.setState({ sessions: { selected: { ...loaded, attached: true, restoring: false } } })
++    )
++  )
++  expect(runtime.marked).toEqual(["selected"])
++})
++
++test("a newer completion is acknowledged even when the visible run state is still done", async () => {
++  const done = runState("selected", "done")
++  applyRunStates([done])
++  renderVisibleHook(() => useReadVisibleSession("selected", true))
++  await act(() => Promise.resolve())
++  expect(runtime.markedVersions).toEqual([1])
++
++  await act(() => Promise.try(() => applyRunStates([{ ...done, version: 3 }])))
++
++  expect(runtime.marked).toEqual(["selected", "selected"])
++  expect(runtime.markedVersions).toEqual([1, 3])
++})
++
++
++test("a blurred visible pane waits for window focus and failures are reported without a retry", async () => {
++  applyRunStates([runState("selected", "done")])
++  acknowledge.mockRejectedValueOnce(new Error("acknowledgement failed"))
++  renderVisibleHook(() => useReadVisibleSession("selected", true))
++  act(() => focusChanged(false))
++  await act(() => Promise.resolve())
++  expect(acknowledge).not.toHaveBeenCalled()
++  await act(() => focusChanged(true))
++  expect(acknowledge).toHaveBeenCalledTimes(1)
++  expect(errors).toHaveBeenCalledTimes(1)
++  await act(() => Promise.resolve())
++  expect(acknowledge).toHaveBeenCalledTimes(1)
++})
+diff --git a/packages/chat/src/conversation/branch-locales.ts b/packages/chat/src/conversation/branch-locales.ts
+new file mode 100644
+index 00000000..8ac818a2
+--- /dev/null
++++ b/packages/chat/src/conversation/branch-locales.ts
+@@ -0,0 +1,94 @@
++// Shared branch labels extracted from the U reference application.
++export const branchLocales = {
++  "ar": {
++    "creating": "Creating chat branch…",
++    "create": "Create chat branch",
++    "continuedFrom": "Continue from original chat",
++    "sourceUnavailable": "Original chat unavailable",
++    "fork": "Branch chat"
++  },
++  "de": {
++    "creating": "Creating chat branch…",
++    "create": "Create chat branch",
++    "continuedFrom": "Continue from original chat",
++    "sourceUnavailable": "Original chat unavailable",
++    "fork": "Branch chat"
++  },
++  "en": {
++    "creating": "Creating chat branch…",
++    "create": "Create chat branch",
++    "continuedFrom": "Continue from original chat",
++    "sourceUnavailable": "Original chat unavailable",
++    "fork": "Branch chat"
++  },
++  "es": {
++    "creating": "Creating chat branch…",
++    "create": "Create chat branch",
++    "continuedFrom": "Continue from original chat",
++    "sourceUnavailable": "Original chat unavailable",
++    "fork": "Branch chat"
++  },
++  "fr": {
++    "creating": "Creating chat branch…",
++    "create": "Create chat branch",
++    "continuedFrom": "Continue from original chat",
++    "sourceUnavailable": "Original chat unavailable",
++    "fork": "Branch chat"
++  },
++  "hi": {
++    "creating": "Creating chat branch…",
++    "create": "Create chat branch",
++    "continuedFrom": "Continue from original chat",
++    "sourceUnavailable": "Original chat unavailable",
++    "fork": "Branch chat"
++  },
++  "id": {
++    "creating": "Creating chat branch…",
++    "create": "Create chat branch",
++    "continuedFrom": "Continue from original chat",
++    "sourceUnavailable": "Original chat unavailable",
++    "fork": "Branch chat"
++  },
++  "it": {
++    "creating": "Creating chat branch…",
++    "create": "Create chat branch",
++    "continuedFrom": "Continue from original chat",
++    "sourceUnavailable": "Original chat unavailable",
++    "fork": "Branch chat"
++  },
++  "ja": {
++    "creating": "Creating chat branch…",
++    "create": "Create chat branch",
++    "continuedFrom": "Continue from original chat",
++    "sourceUnavailable": "Original chat unavailable",
++    "fork": "Branch chat"
++  },
++  "ko": {
++    "creating": "Creating chat branch…",
++    "create": "Create chat branch",
++    "continuedFrom": "Continue from original chat",
++    "sourceUnavailable": "Original chat unavailable",
++    "fork": "Branch chat"
++  },
++  "pt-BR": {
++    "creating": "Creating chat branch…",
++    "create": "Create chat branch",
++    "continuedFrom": "Continue from original chat",
++    "sourceUnavailable": "Original chat unavailable",
++    "fork": "Branch chat"
++  },
++  "ru": {
++    "creating": "Creating chat branch…",
++    "create": "Create chat branch",
++    "continuedFrom": "Continue from original chat",
++    "sourceUnavailable": "Original chat unavailable",
++    "fork": "Branch chat"
++  },
++  "zh-CN": {
++    "creating": "正在创建分支会话…",
++    "create": "创建聊天分支",
++    "continuedFrom": "从原聊天继续",
++    "sourceUnavailable": "原会话不可用",
++    "fork": "创建聊天分叉"
++  }
++} as const
+diff --git a/packages/chat/src/conversation/chat-branches.tsx b/packages/chat/src/conversation/chat-branches.tsx
+new file mode 100644
+index 00000000..4781d06e
+--- /dev/null
++++ b/packages/chat/src/conversation/chat-branches.tsx
+@@ -0,0 +1,194 @@
++import type { Item, Session } from "@nyssance/codex-acp-v2/client"
++import { codexExtensionCapabilities, codexTurnId } from "@nyssance/codex-acp-v2/client"
++import type { Turn } from "../session-timeline/turns"
++import { SplitIcon } from "lucide-react"
++import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from "react"
++
++import type { ForkOrigin, SessionSummary } from "@nyssance/codex-acp-v2/client"
++import { Button } from "@/components/ui/button"
++import { Separator } from "@/components/ui/separator"
++import { Spinner } from "@/components/ui/spinner"
++import { useConversation } from "./context"
++import { useClientState as useApp, reportError } from "../session-timeline/host"
++
++type BranchActions = {
++  canFork: boolean
++  atTurn: boolean
++  /** Whether a fork can start after this native turn: the agent announced a cursor there. */
++  canForkAfter: (turnId: string) => boolean
++  origin: ForkOrigin | undefined
++  boundaryItem: Item | undefined
++  openingSource: boolean
++  openSource: () => void
++  pending: boolean
++  fork: (turnId?: string) => void
++}
++const BranchContext = createContext<BranchActions | null>(null)
++
++export function ChatBranchProvider({
++  session,
++  onSelect,
++  children
++}: {
++  session: Session
++  onSelect?: (sessionRow: SessionSummary) => void
++  children: ReactNode
++}) {
++  const { client, host } = useConversation()
++  const agent = useApp((state) => state.agent)
++  const connected = useApp((state) => state.connection === "ready")
++  const features = codexExtensionCapabilities(agent)
++  const origin = useApp((state) => state.forkOrigins[session.id])
++  // The turn index announces cursors too, so the actions follow it.
++  useApp((state) => state.historyNavigation[session.id])
++  // A native turn may contain several user messages and therefore several UI batches.
++  // Only its final item owns the marker, not every batch with the same turn id.
++  const boundaryItem = session.items.findLast(
++    (item) => origin?.boundaryTurnId != null && codexTurnId(item._meta) === origin.boundaryTurnId
++  )
++  const { host: { t } } = useConversation()
++  const [openingSource, setOpeningSource] = useState(false)
++  const sourceBusy = useRef(false)
++  const [pending, setPending] = useState(false)
++  const busy = useRef(false)
++  const mounted = useRef(true)
++  useEffect(() => {
++    mounted.current = true
++    return () => {
++      mounted.current = false
++    }
++  }, [])
++  const canFork =
++    onSelect !== undefined &&
++    connected &&
++    client.fork !== undefined &&
++    client.canForkAfterTurn !== undefined &&
++    client.readSessionSummary !== undefined &&
++    !session.restoring &&
++    session.state === "idle" &&
++    agent?.capabilities?.session?.fork != null
++  const openSource = () => {
++    if (!origin || !onSelect || !connected || !client.readSessionSummary || sourceBusy.current) return
++    sourceBusy.current = true
++    setOpeningSource(true)
++    void client
++      .readSessionSummary(origin.sourceId)
++      .then((sessionRow) => {
++        if (!mounted.current) return
++        if (!sessionRow) throw new Error(t("conversation.branches.sourceUnavailable"))
++        onSelect(sessionRow)
++      })
++      .catch((error: unknown) => {
++        if (mounted.current) reportError(host, error)
++      })
++      .finally(() => {
++        sourceBusy.current = false
++        if (mounted.current) setOpeningSource(false)
++      })
++  }
++  const fork = (turnId?: string) => {
++    if (!canFork || !client.fork || busy.current) return
++    busy.current = true
++    setPending(true)
++    void client
++      .fork(session.id, session.cwd, turnId)
++      .then((id) => {
++        const sessionRow = client.state.sessionList.find((entry) => entry.sessionId === id)
++        if (!sessionRow) throw new Error("Forked chat is missing from the session list")
++        if (mounted.current) onSelect?.(sessionRow)
++      })
++      .catch((error: unknown) => reportError(host, error))
++      .finally(() => {
++        busy.current = false
++        if (mounted.current) setPending(false)
++      })
++  }
++  const value =
++    onSelect === undefined
++      ? null
++      : {
++          canFork,
++          atTurn: features.forkAtTurn,
++          canForkAfter: (turnId: string) => client.canForkAfterTurn?.(session.id, turnId) ?? false,
++          origin,
++          boundaryItem,
++          openingSource: openingSource || !connected,
++          openSource,
++          pending,
++          fork
++        }
++  return <BranchContext value={value}>{children}</BranchContext>
++}
++
++/** Progress belongs to the source conversation until the child can be selected. */
++export function ForkProgress() {
++  const actions = useContext(BranchContext)
++  const { host: { t } } = useConversation()
++  if (!actions?.pending) return null
++  return (
++    <div
++      role="status"
++      aria-live="polite"
++      aria-atomic="true"
++      data-fork-progress=""
++      className="flex shrink-0 items-center gap-2 border-b px-6 py-3 text-sm text-muted-foreground"
++    >
++      <Spinner className="size-4" role="presentation" aria-hidden="true" />
++      {t("conversation.branches.creating")}
++    </div>
++  )
++}
++
++export function ForkTurnButton({ turnId, labelled = false }: { turnId: string | null; labelled?: boolean }) {
++  const actions = useContext(BranchContext)
++  const { host: { t } } = useConversation()
++  const label = t(labelled ? "conversation.branches.fork" : "conversation.branches.create")
++  if (!actions?.atTurn || turnId === null || !actions.canForkAfter(turnId)) return null
++  return (
++    <Button
++      variant={labelled ? "outline" : "ghost"}
++      size={labelled ? "sm" : "icon"}
++      className={
++        labelled
++          ? "cursor-pointer text-foreground focus-visible:ring-0 active:translate-y-0 disabled:cursor-not-allowed"
++          : "codex-message-action focus-visible:ring-0 active:translate-y-0"
++      }
++      aria-label={label}
++      title={label}
++      disabled={!actions.canFork || actions.pending}
++      onClick={() => actions.fork(turnId)}
++    >
++      {!labelled && <SplitIcon className="rotate-90" />}
++      {labelled && label}
++    </Button>
++  )
++}
++
++/** The marker stays at the inherited turn, even as this branch grows. */
++export function ForkOriginDivider({ turn }: { turn?: Turn }) {
++  const actions = useContext(BranchContext)
++  const { host: { t } } = useConversation()
++  const origin = actions?.origin
++  if (!actions || !origin) return null
++  const atBoundary =
++    turn === undefined
++      ? origin.boundaryTurnId === null
++      : actions.boundaryItem !== undefined && turn.items.includes(actions.boundaryItem)
++  if (!atBoundary) return null
++  return (
++    <div className="flex items-center gap-3 py-4" data-fork-origin={origin.sourceId}>
++      <Separator className="min-w-0 flex-1" />
++      <Button
++        variant="link"
++        size="xs"
++        className="max-w-[75%] min-w-0 text-muted-foreground"
++        disabled={actions.openingSource}
++        onClick={actions.openSource}
++      >
++        <SplitIcon className="size-3.5 rotate-90" />
++        <span>{t("conversation.branches.continuedFrom")}</span>
++      </Button>
++      <Separator className="min-w-0 flex-1" />
++    </div>
++  )
++}
+diff --git a/packages/chat/src/conversation/undo-actions.tsx b/packages/chat/src/conversation/undo-actions.tsx
+new file mode 100644
+index 00000000..92900a97
+--- /dev/null
++++ b/packages/chat/src/conversation/undo-actions.tsx
+@@ -0,0 +1,125 @@
++import { createStore, type Store } from "@alwith/api/client"
++import type { ToolItem } from "@nyssance/codex-acp-v2/client"
++import { Redo2Icon, Undo2Icon } from "lucide-react"
++import { useMemo, useSyncExternalStore } from "react"
++
++import { Button } from "@/components/ui/button"
++import { useConversation } from "./context"
++import type { ConversationClient } from "./types"
++
++import { filePatches, updateUndone } from "./undo"
++
++interface ActionState {
++  pending: boolean
++  undone: boolean[]
++  error: string | null
++}
++// Transient action state survives virtualized card remounts; it is never conversation history.
++type ActionEntries = { entries: Record<string, ActionState> }
++const actionStores = new WeakMap<ConversationClient, Store<ActionEntries>>()
++function actionsFor(client: ConversationClient): Store<ActionEntries> {
++  let store = actionStores.get(client)
++  if (!store) {
++    store = createStore<ActionEntries>({ entries: {} })
++    actionStores.set(client, store)
++  }
++  return store
++}
++const initial: ActionState = { pending: false, undone: [], error: null }
++
++export function UndoActions({ sessionId, items }: { sessionId: string; items: ToolItem[] }) {
++  const { client, host } = useConversation()
++  const { t } = host
++  const actions = actionsFor(client)
++  const batch = useMemo(() => {
++    try {
++      return { patches: filePatches(items), error: null }
++    } catch {
++      return { patches: [], error: t("conversation.undo.unsupported") }
++    }
++  }, [items, t])
++  const key = JSON.stringify([sessionId, items.map((item) => item.id), batch.patches])
++  const state = useSyncExternalStore(
++    (listener) => actions.subscribe(listener),
++    () => actions.getState().entries[key] ?? initial
++  )
++  const session = useSyncExternalStore(
++    (listener) => client.store.subscribe(listener),
++    () => client.state.sessions[sessionId]
++  )
++  const blocked = !host.applyFilePatches || session?.state !== "idle" || session.restoring || session.readOnly
++  const set = (value: ActionState) =>
++    actions.setState({
++      entries: { ...actions.getState().entries, [key]: value }
++    })
++  const run = async (reverse: boolean) => {
++    if (actions.getState().entries[key]?.pending || blocked || batch.error) return
++    const current = actions.getState().entries[key] ?? initial
++    const selected = batch.patches
++      .map((_, index) => index)
++      .filter((index) => Boolean(current.undone[index]) !== reverse)
++    if (!selected.length) return
++    set({ ...current, pending: true, error: null })
++    try {
++      const live = client.state.sessions[sessionId]
++      if (live?.state !== "idle" || live.restoring || live.readOnly) throw new Error(t("conversation.undo.busy"))
++      const result = await host.applyFilePatches!({
++        root: live.cwd,
++        patches: selected.map((index) => batch.patches[index]),
++        reverse
++      })
++      set({
++        pending: false,
++        undone: updateUndone(current.undone, selected, result, reverse),
++        error: result.failed
++          ? t("conversation.undo.failed", {
++              count: result.applied.length,
++              detail: result.failed.message
++            })
++          : (result.warning ?? null)
++      })
++    } catch (error) {
++      set({
++        ...current,
++        pending: false,
++        error: error instanceof Error ? error.message : typeof error === "object" && error !== null && "message" in error ? String(error.message) : String(error)
++      })
++    }
++  }
++  const hasUndone = state.undone.some(Boolean)
++  const hasApplied = batch.patches.some((_, index) => !state.undone[index])
++  const description = batch.error ?? state.error ?? (blocked ? t("conversation.undo.busy") : undefined)
++  return (
++    <div className="flex min-w-0 items-center gap-1 overflow-x-auto" data-undo-actions>
++      {hasApplied || batch.error ? (
++        <Button
++          variant="ghost"
++          size="sm"
++          disabled={state.pending || blocked || !!batch.error}
++          title={description}
++          onClick={() => void run(true)}
++        >
++          <Undo2Icon className="size-3.5" />
++          {t(state.pending ? "conversation.undo.working" : "conversation.undo.undo")}
++        </Button>
++      ) : null}
++      {hasUndone ? (
++        <Button
++          variant="ghost"
++          size="sm"
++          disabled={state.pending || blocked}
++          title={description}
++          onClick={() => void run(false)}
++        >
++          <Redo2Icon className="size-3.5" />
++          {t("conversation.undo.reapply")}
++        </Button>
++      ) : null}
++      {state.error ? (
++        <span role="status" className="max-w-64 text-xs break-words whitespace-pre-wrap text-muted-foreground">
++          {state.error}
++        </span>
++      ) : null}
++    </div>
++  )
++}
+diff --git a/packages/chat/src/conversation/undo-locales.ts b/packages/chat/src/conversation/undo-locales.ts
+new file mode 100644
+index 00000000..a3db60be
+--- /dev/null
++++ b/packages/chat/src/conversation/undo-locales.ts
+@@ -0,0 +1,107 @@
++// Shared edit action labels from the U reference application.
++export const undoLocales = {
++  "ar": {
++    "undo": "Undo",
++    "reapply": "Reapply",
++    "working": "Working…",
++    "unsupported": "These edits lack complete reversible text patches or exceed the supported limits.",
++    "busy": "Wait for this conversation to finish before changing files.",
++    "failed": "Applied {{count}} batches. Remaining batches were not applied: {{detail}}"
++  },
++  "de": {
++    "undo": "Undo",
++    "reapply": "Reapply",
++    "working": "Working…",
++    "unsupported": "These edits lack complete reversible text patches or exceed the supported limits.",
++    "busy": "Wait for this conversation to finish before changing files.",
++    "failed": "Applied {{count}} batches. Remaining batches were not applied: {{detail}}"
++  },
++  "en": {
++    "undo": "Undo",
++    "reapply": "Reapply",
++    "working": "Working…",
++    "unsupported": "These edits lack complete reversible text patches or exceed the supported limits.",
++    "busy": "Wait for this conversation to finish before changing files.",
++    "failed": "Applied {{count}} batches. Remaining batches were not applied: {{detail}}"
++  },
++  "es": {
++    "undo": "Undo",
++    "reapply": "Reapply",
++    "working": "Working…",
++    "unsupported": "These edits lack complete reversible text patches or exceed the supported limits.",
++    "busy": "Wait for this conversation to finish before changing files.",
++    "failed": "Applied {{count}} batches. Remaining batches were not applied: {{detail}}"
++  },
++  "fr": {
++    "undo": "Undo",
++    "reapply": "Reapply",
++    "working": "Working…",
++    "unsupported": "These edits lack complete reversible text patches or exceed the supported limits.",
++    "busy": "Wait for this conversation to finish before changing files.",
++    "failed": "Applied {{count}} batches. Remaining batches were not applied: {{detail}}"
++  },
++  "hi": {
++    "undo": "Undo",
++    "reapply": "Reapply",
++    "working": "Working…",
++    "unsupported": "These edits lack complete reversible text patches or exceed the supported limits.",
++    "busy": "Wait for this conversation to finish before changing files.",
++    "failed": "Applied {{count}} batches. Remaining batches were not applied: {{detail}}"
++  },
++  "id": {
++    "undo": "Undo",
++    "reapply": "Reapply",
++    "working": "Working…",
++    "unsupported": "These edits lack complete reversible text patches or exceed the supported limits.",
++    "busy": "Wait for this conversation to finish before changing files.",
++    "failed": "Applied {{count}} batches. Remaining batches were not applied: {{detail}}"
++  },
++  "it": {
++    "undo": "Undo",
++    "reapply": "Reapply",
++    "working": "Working…",
++    "unsupported": "These edits lack complete reversible text patches or exceed the supported limits.",
++    "busy": "Wait for this conversation to finish before changing files.",
++    "failed": "Applied {{count}} batches. Remaining batches were not applied: {{detail}}"
++  },
++  "ja": {
++    "undo": "Undo",
++    "reapply": "Reapply",
++    "working": "Working…",
++    "unsupported": "These edits lack complete reversible text patches or exceed the supported limits.",
++    "busy": "Wait for this conversation to finish before changing files.",
++    "failed": "Applied {{count}} batches. Remaining batches were not applied: {{detail}}"
++  },
++  "ko": {
++    "undo": "Undo",
++    "reapply": "Reapply",
++    "working": "Working…",
++    "unsupported": "These edits lack complete reversible text patches or exceed the supported limits.",
++    "busy": "Wait for this conversation to finish before changing files.",
++    "failed": "Applied {{count}} batches. Remaining batches were not applied: {{detail}}"
++  },
++  "pt-BR": {
++    "undo": "Undo",
++    "reapply": "Reapply",
++    "working": "Working…",
++    "unsupported": "These edits lack complete reversible text patches or exceed the supported limits.",
++    "busy": "Wait for this conversation to finish before changing files.",
++    "failed": "Applied {{count}} batches. Remaining batches were not applied: {{detail}}"
++  },
++  "ru": {
++    "undo": "Undo",
++    "reapply": "Reapply",
++    "working": "Working…",
++    "unsupported": "These edits lack complete reversible text patches or exceed the supported limits.",
++    "busy": "Wait for this conversation to finish before changing files.",
++    "failed": "Applied {{count}} batches. Remaining batches were not applied: {{detail}}"
++  },
++  "zh-CN": {
++    "undo": "撤销修改",
++    "reapply": "重新应用",
++    "working": "处理中…",
++    "unsupported": "这些修改缺少完整的可撤销文本补丁，或超出了支持范围。",
++    "busy": "请等待当前会话结束后再操作。",
++    "failed": "已处理 {{count}} 批修改，其余未执行：{{detail}}"
++  }
++} as const
+diff --git a/packages/chat/src/conversation/undo.ts b/packages/chat/src/conversation/undo.ts
+new file mode 100644
+index 00000000..6fd667fa
+--- /dev/null
++++ b/packages/chat/src/conversation/undo.ts
+@@ -0,0 +1,84 @@
++import type { ToolItem } from "@nyssance/codex-acp-v2/client"
++import { isDiffEntry } from "@nyssance/codex-acp-v2/client"
++
++export interface FilePatch {
++  oldPath: string | null
++  newPath: string | null
++  patch: string
++}
++export interface PatchResult {
++  applied: number[]
++  warning?: string | null
++  failed: { index: number; message: string } | null
++}
++
++/** Keep each ACP diff as an independent batch; repeated edits must retain their order. */
++export function filePatches(items: ToolItem[]): FilePatch[] {
++  const patches: FilePatch[] = []
++  for (const item of items) {
++    for (const entry of item.content) {
++      if (!isDiffEntry(entry)) continue
++      if (item.status !== "completed" || entry.changes.length !== 1 || !entry.patch?.text)
++        throw new Error("conversation.undo.unsupported")
++      const change = entry.changes[0]
++      if (!change || typeof change.path !== "string") throw new Error("conversation.undo.unsupported")
++      const path = change.path
++      switch (change.operation) {
++        case "add":
++          patches.push({
++            oldPath: null,
++            newPath: path,
++            patch: entry.patch.text
++          })
++          break
++        case "delete":
++          patches.push({
++            oldPath: path,
++            newPath: null,
++            patch: entry.patch.text
++          })
++          break
++        case "modify":
++          patches.push({
++            oldPath: path,
++            newPath: path,
++            patch: entry.patch.text
++          })
++          break
++        case "move":
++          if (typeof change.oldPath !== "string") throw new Error("conversation.undo.unsupported")
++          patches.push({
++            oldPath: change.oldPath,
++            newPath: path,
++            patch: entry.patch.text
++          })
++          break
++        default:
++          throw new Error("conversation.undo.unsupported")
++      }
++    }
++  }
++  if (
++    !patches.length ||
++    patches.length > 256 ||
++    new TextEncoder().encode(patches.map((p) => p.patch).join("")).length > 1_048_576
++  )
++    throw new Error("conversation.undo.unsupported")
++  return patches
++}
++
++/** A partial result changes only the batches the backend confirmed. */
++export function updateUndone(
++  previous: readonly boolean[],
++  selected: readonly number[],
++  result: PatchResult,
++  reverse: boolean
++): boolean[] {
++  const next = [...previous]
++  for (const index of result.applied) {
++    const original = selected[index]
++    if (original === undefined) throw new Error("Invalid patch result index")
++    next[original] = reverse
++  }
++  return next
++}
+diff --git a/packages/chat/src/conversation/use-read-visible-session.ts b/packages/chat/src/conversation/use-read-visible-session.ts
+new file mode 100644
+index 00000000..151dcd01
+--- /dev/null
++++ b/packages/chat/src/conversation/use-read-visible-session.ts
+@@ -0,0 +1,41 @@
++import { useEffect, useState } from "react"
++import { useClientState } from "../session-timeline/host"
++import { report, useConversation } from "./context"
++
++/** A selected chat is read only after its contents are visible in a focused window. */
++export function useReadVisibleSession(sessionId: string, visible: boolean): void {
++  const { host } = useConversation()
++  const { windowFocus, acknowledgeRead } = host
++  const [focused, setFocused] = useState(false)
++  useEffect(() => {
++    setFocused(false)
++    if (!windowFocus) return
++    let disposed = false
++    let changed = false
++    let stop: (() => void) | undefined
++    report(host, windowFocus.subscribe(value => {
++      changed = true
++      if (!disposed) setFocused(value)
++    }).then(unlisten => {
++      if (disposed) unlisten()
++      else stop = unlisten
++    }))
++    report(host, windowFocus.current().then(value => {
++      if (!disposed && !changed) setFocused(value)
++    }))
++    return () => { disposed = true; stop?.() }
++  }, [windowFocus])
++  const doneVersion = useClientState(state => {
++    const run = state.runStates[sessionId]
++    return run?.state === "done" ? run.version : null
++  })
++  const readable = useClientState(state => {
++    const session = state.sessions[sessionId]
++    return !!session && !session.restoring && (session.attached || session.readOnly) && session.items.length > 0
++  })
++  useEffect(() => {
++    if (visible && focused && readable && doneVersion !== null && acknowledgeRead) {
++      report(host, acknowledgeRead(sessionId, doneVersion))
++    }
++  }, [acknowledgeRead, visible, focused, readable, sessionId, doneVersion])
++}

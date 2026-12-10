@@ -1,0 +1,1353 @@
+diff --git a/packages/browser/README.md b/packages/browser/README.md
+index 457b5c96..60053002 100644
+--- a/packages/browser/README.md
++++ b/packages/browser/README.md
+@@ -4,3 +4,16 @@ Shared Chromium extension discovery, native messaging registration, and browser
+ 
+ - `@alwith/module-browser`: `useBrowserBridge` and `probeBrowserBridge` over a `BrowserBridgeHost`; `@alwith/module-browser/commands` holds the generated plugin commands; `@alwith/module-browser/stage` stages the bridge files at build time.
+ - `alwith-browser` (crates.io): register `.plugin(alwith_browser::init(bun, development_bridge))`, where `bun` returns the application's Bun sidecar and `development_bridge` the staged `chrome-bridge` directory for debug builds (release builds use `<resources>/chrome-bridge`). Grant `alwith-browser:default` to the window that shows the bridge settings.
++
++## Shared browser state
++
++`@alwith/module-browser/core` exports the default tab ordering, groups, session
++history persistence, address/shortcut handling, browsing library and downloads.
++Create `createBrowserLibrary(storage)` and `createDownloadLibrary(storage)` per
++profile; call `dispose()` with their owner. Importing the module does not open a
++profile or create storage subscriptions. Address and bookmark parsing accept
++localized error labels from the host.
++
++This is the state layer extracted from U. Embedded browser surfaces, extensions
++and AI tools still require their shared native lifecycle and UI extraction; the
++external Chrome bridge and this core do not alone provide that workspace.
+diff --git a/packages/browser/package.json b/packages/browser/package.json
+index b7876aaf..6e08d26b 100644
+--- a/packages/browser/package.json
++++ b/packages/browser/package.json
+@@ -22,6 +22,10 @@
+     "./commands": {
+       "types": "./dist/generated/commands.d.ts",
+       "import": "./dist/generated/commands.js"
++    },
++    "./core": {
++      "types": "./dist/core.d.ts",
++      "import": "./dist/core.js"
+     }
+   },
+   "scripts": {
+@@ -40,7 +44,8 @@
+   },
+   "devDependencies": {
+     "@types/react": "^19.3.0",
+-    "@tauri-apps/api": "^3.0.0-alpha.3"
++    "@tauri-apps/api": "^3.0.0-alpha.3",
++    "@happy-dom/global-registrator": "^21.0.4"
+   },
+   "publishConfig": {
+     "access": "public",
+@@ -50,5 +55,8 @@
+     "type": "git",
+     "url": "git+https://github.com/ALwith-ai/alwith-modules.git",
+     "directory": "packages/browser"
++  },
++  "dependencies": {
++    "zustand": "^5.1.0"
+   }
+ }
+diff --git a/packages/browser/bunfig.toml b/packages/browser/bunfig.toml
+new file mode 100644
+index 00000000..5d760657
+--- /dev/null
++++ b/packages/browser/bunfig.toml
+@@ -0,0 +1,2 @@
++[test]
++preload = ["./test/setup-dom.ts"]
+diff --git a/packages/browser/src/core.ts b/packages/browser/src/core.ts
+new file mode 100644
+index 00000000..3250e019
+--- /dev/null
++++ b/packages/browser/src/core.ts
+@@ -0,0 +1,7 @@
++export * from "./core/tab-groups"
++export * from "./core/tab-order"
++export * from "./core/tab-store"
++export * from "./core/commands"
++export * from "./core/address"
++export * from "./core/downloads"
++export * from "./core/library"
+diff --git a/packages/browser/src/core/__tests__/address.test.ts b/packages/browser/src/core/__tests__/address.test.ts
+new file mode 100644
+index 00000000..0aa13736
+--- /dev/null
++++ b/packages/browser/src/core/__tests__/address.test.ts
+@@ -0,0 +1,37 @@
++import { expect, test } from "bun:test"
++
++import { resolveAddress, translationOf } from "../address"
++
++test.each([
++  ["example.com", "https://example.com/"],
++  [" localhost:5173/app?q=test ", "http://localhost:5173/app?q=test"],
++  ["127.0.0.1:3000", "http://127.0.0.1:3000/"],
++  ["[::1]:8080", "http://[::1]:8080/"],
++  ["app.localhost:5173", "http://app.localhost:5173/"],
++  ["https://example.com/path#part", "https://example.com/path#part"],
++  ["hello world", "https://www.google.com/search?q=hello%20world"],
++  ["", "about:blank"]
++])("resolves %s", (input, expected) => expect(resolveAddress(input)).toBe(expected))
++
++test.each(["javascript:alert(1)", "file:///etc/passwd", "https://user:password@example.com"])(
++  "rejects unsupported or credential-bearing navigation %s",
++  (input) => expect(() => resolveAddress(input)).toThrow()
++)
++
++test("the extensions page is the one internal page that can be typed", () => {
++  expect(resolveAddress("chrome://extensions")).toBe("chrome://extensions/")
++  expect(resolveAddress(" CHROME://EXTENSIONS/ ")).toBe("chrome://extensions/")
++  expect(() => resolveAddress("chrome://settings")).toThrow()
++  expect(() => resolveAddress("chrome://extensions/../settings")).toThrow()
++})
++
++test("the source of a web page is an address a tab may show, and of nothing else", () => {
++  expect(resolveAddress("view-source:https://example.com/a")).toBe("view-source:https://example.com/a")
++  expect(() => resolveAddress("view-source:file:///etc/passwd")).toThrow()
++})
++
++test("a page is translated by handing its address to the translation service in the reader's language", () => {
++  expect(translationOf("https://example.com/a?b=1&c=2", "zh-CN")).toBe(
++    "https://translate.google.com/translate?sl=auto&tl=zh-CN&u=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1%26c%3D2"
++  )
++})
+diff --git a/packages/browser/src/core/__tests__/commands.test.ts b/packages/browser/src/core/__tests__/commands.test.ts
+new file mode 100644
+index 00000000..57d12133
+--- /dev/null
++++ b/packages/browser/src/core/__tests__/commands.test.ts
+@@ -0,0 +1,36 @@
++import { expect, test } from "bun:test"
++
++import { isPaneCommand, keyCommand } from "../commands"
++
++const key = (code: string, extra: Partial<Parameters<typeof keyCommand>[0]> = {}) =>
++  keyCommand({ code, metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, ...extra })
++
++test("browser chords map to commands and editing chords stay with the page", () => {
++  expect(key("KeyL")).toBe("focus-address")
++  expect(key("KeyR")).toBe("reload")
++  expect(key("KeyR", { shiftKey: true })).toBe("hard-reload")
++  expect(key("KeyT", { shiftKey: true })).toBe("reopen-tab")
++  expect(key("Digit9")).toBe("tab-last")
++  expect(key("BracketRight", { shiftKey: true })).toBe("next-tab")
++  expect(key("KeyF")).toBe("find")
++  expect(key("KeyG", { shiftKey: true })).toBe("find-previous")
++  expect(key("KeyD")).toBe("bookmark")
++  expect(key("KeyP")).toBe("print")
++  expect(key("KeyU", { altKey: true })).toBe("view-source")
++  expect(key("KeyU")).toBeUndefined()
++  for (const code of ["KeyA", "KeyC", "KeyV", "KeyX", "KeyZ"]) expect(key(code)).toBeUndefined()
++  expect(key("KeyZ", { shiftKey: true })).toBeUndefined()
++})
++
++test("a chord needs exactly the command modifier and never fires during composition", () => {
++  expect(key("KeyL", { metaKey: false })).toBeUndefined()
++  expect(key("KeyL", { metaKey: false, ctrlKey: true })).toBeUndefined()
++  expect(key("KeyL", { altKey: true })).toBeUndefined()
++  expect(key("KeyL", { ctrlKey: true })).toBeUndefined()
++  expect(key("KeyL", { isComposing: true })).toBeUndefined()
++})
++
++test("pane commands are the ones a single tab handles", () => {
++  expect(isPaneCommand("stop")).toBe(true)
++  expect(isPaneCommand("new-tab")).toBe(false)
++})
+diff --git a/packages/browser/src/core/__tests__/downloads.test.ts b/packages/browser/src/core/__tests__/downloads.test.ts
+new file mode 100644
+index 00000000..c388c002
+--- /dev/null
++++ b/packages/browser/src/core/__tests__/downloads.test.ts
+@@ -0,0 +1,26 @@
++import { expect, test } from "bun:test"
++
++import { addDownload, type DownloadRecord, loadDownloads } from "../downloads"
++
++const record = (at: number): DownloadRecord => ({
++  url: `https://a.example/f/${at}.zip`,
++  path: `/Users/me/Downloads/${at}.zip`,
++  state: "finished",
++  at
++})
++
++test("the newest download comes first and the list is bounded", () => {
++  let records: DownloadRecord[] = []
++  for (let at = 0; at < 130; at++) records = addDownload(records, record(at))
++  expect(records).toHaveLength(100)
++  expect(records[0]!.at).toBe(129)
++  expect(records.at(-1)!.at).toBe(30)
++})
++
++test("a saved list is read back, and a damaged one is refused rather than guessed at", () => {
++  const stored = (value: unknown) => ({ getItem: () => JSON.stringify(value) })
++  expect(loadDownloads({ getItem: () => null })).toEqual([])
++  expect(loadDownloads(stored([record(1)]))).toEqual([record(1)])
++  expect(() => loadDownloads(stored([{ ...record(1), state: "progress" }]))).toThrow("Invalid browser downloads")
++  expect(() => loadDownloads(stored({ downloads: [] }))).toThrow("Invalid browser downloads")
++})
+diff --git a/packages/browser/src/core/__tests__/library.test.ts b/packages/browser/src/core/__tests__/library.test.ts
+new file mode 100644
+index 00000000..d27c8d31
+--- /dev/null
++++ b/packages/browser/src/core/__tests__/library.test.ts
+@@ -0,0 +1,168 @@
++import { beforeEach, expect, test } from "bun:test"
++
++import { resolveAddress } from "../address"
++import { type Library, loadLibrary, recordVisit, searchProviders, suggest, topSites } from "../library"
++
++const day = 86_400_000
++const now = 100 * day
++const library = (partial: Partial<Library>): Library => ({ history: [], bookmarks: [], search: "google", ...partial })
++beforeEach(() => localStorage.clear())
++
++test("a repeat visit counts, moves to the front and keeps its title until a new one arrives", () => {
++  let history = recordVisit([], "https://a.example/", "A", 1)
++  history = recordVisit(history, "https://b.example/", "B", 2)
++  history = recordVisit(history, "https://a.example/", "", 3)
++  expect(history).toEqual([
++    { url: "https://a.example/", title: "A", visits: 2, last: 3 },
++    { url: "https://b.example/", title: "B", visits: 1, last: 2 }
++  ])
++  // Internal and non-web locations are not history.
++  expect(recordVisit(history, "about:blank", "", 4)).toEqual(history)
++})
++
++test("history is bounded and drops the oldest pages", () => {
++  let history = recordVisit([], "https://first.example/", "", 0)
++  for (let index = 1; index <= 2000; index++) history = recordVisit(history, `https://site${index}.example/`, "", index)
++  expect(history).toHaveLength(2000)
++  expect(history.some((visit) => visit.url === "https://first.example/")).toBe(false)
++})
++
++test("suggestions answer what was typed: host prefix first, then host, title and path", () => {
++  const value = library({
++    history: [
++      { url: "https://docs.example.com/guide", title: "Guide", visits: 1, last: now },
++      { url: "https://example.com/", title: "Example", visits: 1, last: now },
++      { url: "https://news.site/story-about-example", title: "Story", visits: 50, last: now },
++      { url: "https://other.site/", title: "An example of titles", visits: 1, last: now }
++    ]
++  })
++  expect(suggest(value, "exa", now).map((page) => page.url)).toEqual([
++    "https://example.com/",
++    "https://docs.example.com/guide",
++    "https://other.site/",
++    "https://news.site/story-about-example"
++  ])
++  expect(suggest(value, "https://www.exa", now)[0]?.url).toBe("https://example.com/")
++  expect(suggest(value, "   ", now)).toEqual([])
++  expect(suggest(value, "nothing-matches", now)).toEqual([])
++})
++
++test("habit and bookmarks order pages that match equally well", () => {
++  const value = library({
++    history: [
++      { url: "https://github.com/rare", title: "", visits: 1, last: now - 60 * day },
++      { url: "https://github.com/daily", title: "", visits: 40, last: now },
++      { url: "https://github.com/old-favourite", title: "", visits: 40, last: now - 300 * day }
++    ],
++    bookmarks: [{ url: "https://github.com/starred", title: "Starred" }]
++  })
++  const pages = suggest(value, "github.com/", now)
++  expect(pages[0]).toEqual({ url: "https://github.com/daily", title: "", bookmarked: false })
++  expect(pages.find((page) => page.url === "https://github.com/starred")?.bookmarked).toBe(true)
++  expect(pages.map((page) => page.url).indexOf("https://github.com/starred")).toBeLessThan(
++    pages.map((page) => page.url).indexOf("https://github.com/rare")
++  )
++  expect(suggest(value, "github", now, 2)).toHaveLength(2)
++})
++
++test("the start page offers the most used pages", () => {
++  const history = [
++    { url: "https://a.example/", title: "", visits: 2, last: 5 },
++    { url: "https://b.example/", title: "", visits: 9, last: 1 },
++    { url: "https://c.example/", title: "", visits: 2, last: 7 }
++  ]
++  expect(topSites(history, 2).map((visit) => visit.url)).toEqual(["https://b.example/", "https://c.example/"])
++})
++
++test("a search uses the chosen provider and an address never does", () => {
++  expect(resolveAddress("rust book", searchProviders.duckduckgo.url)).toBe("https://duckduckgo.com/?q=rust%20book")
++  expect(resolveAddress("中文 搜索", searchProviders.baidu.url)).toBe(
++    `https://www.baidu.com/s?wd=${encodeURIComponent("中文 搜索")}`
++  )
++  expect(resolveAddress("example.com", searchProviders.bing.url)).toBe("https://example.com/")
++  expect(resolveAddress("rust book")).toBe("https://www.google.com/search?q=rust%20book")
++})
++
++test("a corrupt or non-web library is rejected instead of trusted", () => {
++  expect(loadLibrary()).toEqual({ history: [], bookmarks: [], search: "google" })
++  const save = (value: unknown) => localStorage.setItem("alwith.browser.library.v1", JSON.stringify(value))
++  save({ history: [], bookmarks: [{ url: "javascript:alert(1)", title: "x" }], search: "google" })
++  expect(() => loadLibrary()).toThrow("Invalid browser library")
++  save({ history: [], bookmarks: [], search: "evil" })
++  expect(() => loadLibrary()).toThrow("Invalid browser library")
++  save({ history: [{ url: "https://a.example/", title: "A", visits: "many", last: 1 }], bookmarks: [], search: "bing" })
++  expect(() => loadLibrary()).toThrow("Invalid browser library")
++  save({ history: [{ url: "https://a.example/", title: "A", visits: 3, last: 1 }], bookmarks: [], search: "bing" })
++  expect(loadLibrary().search).toBe("bing")
++})
++
++test("imported bookmarks are merged without duplicates or non-web entries", async () => {
++  const { addBookmarks, libraryStore } = (await import("../library")).createBrowserLibrary(localStorage)
++  libraryStore.setState({ history: [], bookmarks: [{ url: "https://a.example/", title: "Mine" }], search: "google" })
++  expect(
++    addBookmarks([
++      { url: "https://a.example/", title: "Theirs" },
++      { url: "https://b.example/", title: "B" },
++      { url: "https://b.example/", title: "B again" },
++      { url: "javascript:alert(1)", title: "x" }
++    ])
++  ).toBe(1)
++  expect(libraryStore.getState().bookmarks).toEqual([
++    { url: "https://a.example/", title: "Mine" },
++    { url: "https://b.example/", title: "B" }
++  ])
++})
++
++test("a bookmarks file is read in either format, keeping only web pages", async () => {
++  const { parseBookmarks: parse } = await import("../library")
++  const parseBookmarks = (file: string) => parse(file, "这不是书签文件")
++  const html = `<!DOCTYPE NETSCAPE-Bookmark-file-1>
++<DL><p>
++  <DT><H3>Work</H3>
++  <DL><p>
++    <DT><A HREF="https://docs.example/?a=1&amp;b=2" ADD_DATE="1">Docs &amp; <b>guides</b></A>
++    <DT><a href="javascript:alert(1)">Script</a>
++    <DT><A HREF="http://intranet.example/wiki" ICON="data:image/png;base64,AAA"></A>
++  </DL><p>
++</DL><p>`
++  expect(parseBookmarks(html)).toEqual([
++    { url: "https://docs.example/?a=1&b=2", title: "Docs & guides" },
++    { url: "http://intranet.example/wiki", title: "" }
++  ])
++  const chromium = JSON.stringify({
++    roots: {
++      bookmark_bar: {
++        type: "folder",
++        children: [
++          { type: "url", name: "News", url: "https://news.example/" },
++          { type: "folder", children: [{ type: "url", name: "Settings", url: "chrome://settings/" }] }
++        ]
++      },
++      other: { type: "folder", children: [{ type: "url", name: "Other", url: "https://other.example/" }] }
++    }
++  })
++  expect(parseBookmarks(chromium)).toEqual([
++    { url: "https://news.example/", title: "News" },
++    { url: "https://other.example/", title: "Other" }
++  ])
++  expect(() => parseBookmarks("{}")).toThrow("这不是书签文件")
++  expect(() => parseBookmarks("just some text")).toThrow("这不是书签文件")
++})
++
++test("a page open in another tab is offered as that tab, ahead of an equal answer", () => {
++  const value = library({
++    history: [
++      { url: "https://example.com/", title: "Example", visits: 1, last: now },
++      { url: "https://example.org/", title: "Example", visits: 1, last: now }
++    ]
++  })
++  const open = [
++    { url: "https://example.org/", title: "Example" },
++    { url: "https://examples.dev/never-visited", title: "Open only" }
++  ]
++  expect(suggest(value, "exa", now, 6, open)).toEqual([
++    { url: "https://example.org/", title: "Example", bookmarked: false, open: true },
++    { url: "https://examples.dev/never-visited", title: "Open only", bookmarked: false, open: true },
++    { url: "https://example.com/", title: "Example", bookmarked: false }
++  ])
++})
+diff --git a/packages/browser/src/core/__tests__/storage.test.ts b/packages/browser/src/core/__tests__/storage.test.ts
+new file mode 100644
+index 00000000..f8062017
+--- /dev/null
++++ b/packages/browser/src/core/__tests__/storage.test.ts
+@@ -0,0 +1,32 @@
++import {expect, test} from "bun:test"
++import {createBrowserLibrary} from "../library"
++import {createDownloadLibrary} from "../downloads"
++function storage() {
++ const values = new Map<string,string>()
++ return {getItem: (key:string) => values.get(key) ?? null, setItem: (key:string,value:string) => {values.set(key,value)}}
++}
++test("browser profiles own their stores and stop writing after disposal", () => {
++ const disk = storage(), other = storage()
++ const first = createBrowserLibrary(disk), second = createBrowserLibrary(other)
++ first.visit("https://example.com", "First")
++ expect(second.libraryStore.getState().history).toEqual([])
++ const restored = createBrowserLibrary(disk)
++ expect(restored.libraryStore.getState().history[0]?.title).toBe("First")
++ first.dispose()
++ first.clearHistory()
++ const again = createBrowserLibrary(disk)
++ expect(again.libraryStore.getState().history).toHaveLength(1)
++ second.dispose(); restored.dispose(); again.dispose()
++})
++test("download records persist without sharing another profile and clearing only forgets records", () => {
++ const disk=storage(), first=createDownloadLibrary(disk), second=createDownloadLibrary(storage())
++ const record={url:"https://example.com/a",path:"/downloads/a",state:"finished" as const,at:1}
++ first.recordDownload(record)
++ expect(second.downloadStore.getState()).toEqual([])
++ const restored=createDownloadLibrary(disk)
++ expect(restored.downloadStore.getState()).toEqual([record])
++ restored.clearDownloads()
++ const cleared=createDownloadLibrary(disk)
++ expect(cleared.downloadStore.getState()).toEqual([])
++ first.dispose(); second.dispose(); restored.dispose(); cleared.dispose()
++})
+diff --git a/packages/browser/src/core/__tests__/tab-groups.test.ts b/packages/browser/src/core/__tests__/tab-groups.test.ts
+new file mode 100644
+index 00000000..c7200cea
+--- /dev/null
++++ b/packages/browser/src/core/__tests__/tab-groups.test.ts
+@@ -0,0 +1,44 @@
++import { expect, test } from "bun:test"
++
++import { addSessionTab, joinGroup, leaveGroup, settleGroup, usedGroups } from "../tab-groups"
++
++const strip = (tabs: { id: string; group?: string }[]) => tabs.map((tab) => `${tab.id}${tab.group ?? ""}`).join(" ")
++
++test("conversation tabs reuse their group and stay together across interleaved sessions", () => {
++  const first = addSessionTab([{ id: "user" }], [], { id: "a1" }, "a")
++  const other = addSessionTab(first.tabs, first.groups, { id: "b1" }, "b")
++  const again = addSessionTab(other.tabs, other.groups, { id: "a2" }, "a")
++  expect(again.tabs.map((tab) => tab.id)).toEqual(["user", "a1", "a2", "b1"])
++  expect(again.groups.map((group) => group.sessionId)).toEqual(["a", "b"])
++  expect(again.groups[0]?.color).not.toBe(again.groups[1]?.color)
++  const manual = addSessionTab(again.tabs, again.groups, { id: "manual" })
++  expect(manual.tabs.at(-1)).toEqual({ id: "manual" })
++})
++
++test("a tab joins a group beside its tabs and leaves it past them", () => {
++  const tabs = [{ id: "a", group: "1" }, { id: "b" }, { id: "c", group: "1" }, { id: "d" }]
++  // "a" and "c" are not side by side here only to show where a joining tab goes.
++  expect(strip(joinGroup(tabs, "d", "1"))).toBe("a1 b c1 d1")
++  expect(strip(joinGroup(tabs, "b", "2"))).toBe("a1 b2 c1 d")
++  expect(strip(joinGroup([{ id: "p", pinned: true }, ...tabs], "p", "1"))).toBe("p a1 b c1 d")
++  const grouped = [{ id: "a", group: "1" }, { id: "b", group: "1" }, { id: "c", group: "1" }, { id: "d" }]
++  expect(strip(leaveGroup(grouped, "a"))).toBe("b1 c1 a d")
++  expect(strip(leaveGroup(grouped, "d"))).toBe("a1 b1 c1 d")
++})
++
++test("a moved tab takes the group it lands in, and leaves the one it was taken from", () => {
++  expect(strip(settleGroup([{ id: "a", group: "1" }, { id: "x" }, { id: "b", group: "1" }], "x"))).toBe("a1 x1 b1")
++  expect(strip(settleGroup([{ id: "a", group: "1" }, { id: "x" }, { id: "b", group: "2" }], "x"))).toBe("a1 x b2")
++  expect(strip(settleGroup([{ id: "a", group: "1" }, { id: "c" }, { id: "x", group: "1" }], "x"))).toBe("a1 c x")
++  expect(strip(settleGroup([{ id: "c" }, { id: "x", group: "1" }, { id: "a", group: "1" }], "x"))).toBe("c x1 a1")
++  // The only tab of a group carries the group with it.
++  expect(strip(settleGroup([{ id: "c" }, { id: "x", group: "1" }, { id: "d" }], "x"))).toBe("c x1 d")
++})
++
++test("a group without tabs is gone", () => {
++  const groups = [
++    { id: "1", title: "Work", color: 1 as const },
++    { id: "2", title: "Trip", color: 2 as const }
++  ]
++  expect(usedGroups(groups, [{ id: "a", group: "2" }, { id: "b" }])).toEqual([groups[1]])
++})
+diff --git a/packages/browser/src/core/__tests__/tab-order.test.ts b/packages/browser/src/core/__tests__/tab-order.test.ts
+new file mode 100644
+index 00000000..c7b1b806
+--- /dev/null
++++ b/packages/browser/src/core/__tests__/tab-order.test.ts
+@@ -0,0 +1,38 @@
++import { expect, test } from "bun:test"
++
++import { insertAfter, moveTab, moveTo, pinTab } from "../tab-order"
++
++const ids = (tabs: { id: string; pinned?: boolean }[]) => tabs.map((tab) => (tab.pinned ? `${tab.id}*` : tab.id))
++const tabs = [{ id: "a", pinned: true }, { id: "b", pinned: true }, { id: "c" }, { id: "d" }, { id: "e" }]
++
++test("a tab is dragged among its own kind only", () => {
++  expect(ids(moveTab(tabs, "e", "c"))).toEqual(["a*", "b*", "e", "c", "d"])
++  expect(ids(moveTab(tabs, "c", "e"))).toEqual(["a*", "b*", "d", "e", "c"])
++  expect(ids(moveTab(tabs, "b", "a"))).toEqual(["b*", "a*", "c", "d", "e"])
++  // Not across the line between pinned tabs and the rest, and not onto nothing.
++  expect(ids(moveTab(tabs, "c", "a"))).toEqual(ids(tabs))
++  expect(ids(moveTab(tabs, "a", "d"))).toEqual(ids(tabs))
++  expect(ids(moveTab(tabs, "c", "gone"))).toEqual(ids(tabs))
++})
++
++test("pinning takes a tab to the end of the pinned ones, unpinning to the head of the rest", () => {
++  expect(ids(pinTab(tabs, "e", true))).toEqual(["a*", "b*", "e*", "c", "d"])
++  expect(ids(pinTab(tabs, "a", false))).toEqual(["b*", "a", "c", "d", "e"])
++  expect(ids(pinTab(tabs, "a", true))).toEqual(ids(tabs))
++})
++
++test("a copy sits right after its tab", () => {
++  expect(ids(insertAfter(tabs, "c", { id: "x" }))).toEqual(["a*", "b*", "c", "x", "d", "e"])
++  expect(ids(insertAfter(tabs, "gone", { id: "x" }))).toEqual(["a*", "b*", "c", "d", "e", "x"])
++})
++
++test("a tab is put at a place along the whole strip, within its own kind", () => {
++  expect(ids(moveTo(tabs, "e", 2))).toEqual(["a*", "b*", "e", "c", "d"])
++  expect(ids(moveTo(tabs, "c", 4))).toEqual(["a*", "b*", "d", "e", "c"])
++  // Negative is the end; a place among the pinned ones is the first after them.
++  expect(ids(moveTo(tabs, "c", -1))).toEqual(["a*", "b*", "d", "e", "c"])
++  expect(ids(moveTo(tabs, "e", 0))).toEqual(["a*", "b*", "e", "c", "d"])
++  // A pinned tab stays among the pinned.
++  expect(ids(moveTo(tabs, "a", 4))).toEqual(["b*", "a*", "c", "d", "e"])
++  expect(ids(moveTo(tabs, "missing", 0))).toEqual(ids(tabs))
++})
+diff --git a/packages/browser/src/core/__tests__/tab-store.test.ts b/packages/browser/src/core/__tests__/tab-store.test.ts
+new file mode 100644
+index 00000000..0827e7e1
+--- /dev/null
++++ b/packages/browser/src/core/__tests__/tab-store.test.ts
+@@ -0,0 +1,145 @@
++import { beforeEach, expect, test } from "bun:test"
++
++import { loadTabs, saveTabs } from "../tab-store"
++
++beforeEach(() => localStorage.clear())
++
++test("ordinary pages round-trip and the selection follows the kept tabs", () => {
++  saveTabs(
++    [
++      { url: "https://a.example/", title: "A", bound: false },
++      { url: "https://ai.example/", title: "AI", bound: true },
++      { url: undefined, title: "新标签页", bound: false },
++      { url: "about:blank", title: "新标签页", bound: false },
++      { url: "http://localhost:5173/", title: "Dev", bound: false }
++    ],
++    4
++  )
++  expect(loadTabs()).toEqual({
++    tabs: [
++      { url: "https://a.example/", title: "A" },
++      { url: "http://localhost:5173/", title: "Dev" }
++    ],
++    selected: 1
++  })
++})
++
++test("a selection that was not kept falls back to the last kept tab", () => {
++  saveTabs(
++    [
++      { url: "https://a.example/", title: "A", bound: false },
++      { url: "https://ai.example/", title: "AI", bound: true }
++    ],
++    1
++  )
++  expect(loadTabs()?.selected).toBe(0)
++})
++
++test("nothing restorable clears the saved session", () => {
++  saveTabs([{ url: "https://a.example/", title: "A", bound: false }], 0)
++  saveTabs([{ url: undefined, title: "新标签页", bound: false }], 0)
++  expect(loadTabs()).toBeUndefined()
++})
++
++test("corrupt or non-web entries are rejected instead of opened", () => {
++  localStorage.setItem(
++    "alwith.browser.tabs.v1",
++    JSON.stringify({ tabs: [{ url: "file:///etc/passwd", title: "x" }], selected: 0 })
++  )
++  expect(() => loadTabs()).toThrow("Invalid saved browser tabs")
++  localStorage.setItem("alwith.browser.tabs.v1", JSON.stringify({ tabs: "nope", selected: 0 }))
++  expect(() => loadTabs()).toThrow("Invalid saved browser tabs")
++})
++
++test("a tab keeps the session history that shows its own address and no other", () => {
++  const history = {
++    entries: [
++      { url: "https://a.example/", title: "A" },
++      { url: "https://a.example/next", title: "Next" }
++    ],
++    shown: 1
++  }
++  saveTabs(
++    [
++      { url: "https://a.example/next", title: "Next", bound: false, history },
++      // The tab moved on before its browser reported the new history.
++      { url: "https://b.example/", title: "B", bound: false, history }
++    ],
++    0
++  )
++  expect(loadTabs()?.tabs).toEqual([
++    { url: "https://a.example/next", title: "Next", history },
++    { url: "https://b.example/", title: "B" }
++  ])
++  localStorage.setItem(
++    "alwith.browser.tabs.v1",
++    JSON.stringify({
++      tabs: [
++        {
++          url: "https://a.example/",
++          title: "A",
++          history: { entries: [{ url: "file:///etc/passwd", title: "x" }], shown: 0 }
++        }
++      ],
++      selected: 0
++    })
++  )
++  expect(() => loadTabs()).toThrow("Invalid saved browser tabs")
++})
++
++test("tabs come back in their groups, and a group none of them is in is not kept", () => {
++  saveTabs(
++    [
++      { url: "https://a.example/", title: "A", bound: false, group: "work" },
++      { url: "https://b.example/", title: "B", bound: false, group: "work" },
++      { url: "https://ai.example/", title: "AI", bound: true, group: "gone" },
++      { url: "https://c.example/", title: "C", bound: false }
++    ],
++    0,
++    localStorage,
++    [
++      { id: "gone", title: "Gone", color: 2 },
++      { id: "work", title: "Work", color: 3, collapsed: true }
++    ]
++  )
++  expect(loadTabs()).toEqual({
++    tabs: [
++      { url: "https://a.example/", title: "A", group: 0 },
++      { url: "https://b.example/", title: "B", group: 0 },
++      { url: "https://c.example/", title: "C" }
++    ],
++    selected: 0,
++    groups: [{ title: "Work", color: 3, collapsed: true }]
++  })
++  localStorage.setItem(
++    "alwith.browser.tabs.v1",
++    JSON.stringify({ tabs: [{ url: "https://a.example/", title: "A", group: 1 }], selected: 0, groups: [] })
++  )
++  expect(() => loadTabs()).toThrow("Invalid saved browser tabs")
++})
++
++test("the state a page was left in is kept with its entry, and anything else in its place is refused", () => {
++  const history = {
++    entries: [
++      { url: "https://a.example/", title: "A" },
++      { url: "https://a.example/long", title: "Long", state: "c3RhdGU=" }
++    ],
++    shown: 1
++  }
++  saveTabs([{ url: "https://a.example/long", title: "Long", bound: false, history }], 0)
++  expect(loadTabs()?.tabs[0]?.history).toEqual(history)
++  localStorage.setItem(
++    "alwith.browser.tabs.v1",
++    JSON.stringify({
++      tabs: [
++        {
++          url: "https://a.example/",
++          title: "A",
++          history: { entries: [{ url: "https://a.example/", title: "A", state: 7 }], shown: 0 }
++        }
++      ],
++      selected: 0
++    })
++  )
++  expect(() => loadTabs()).toThrow("Invalid saved browser tabs")
++})
+diff --git a/packages/browser/src/core/address.ts b/packages/browser/src/core/address.ts
+new file mode 100644
+index 00000000..7574575c
+--- /dev/null
++++ b/packages/browser/src/core/address.ts
+@@ -0,0 +1,36 @@
++
++/** The browser's own page that lists installed extensions; the one internal page a tab may show. */
++export const extensionsPage = "chrome://extensions/"
++/** What precedes the address of a page whose source is shown instead of the page. */
++export const sourcePrefix = "view-source:"
++/** Where extensions are installed from. */
++export const extensionStore = "https://chromewebstore.google.com/category/extensions"
++
++/** Resolve user input without coupling browser navigation to a desktop host. */
++export function resolveAddress(input: string, search = "https://www.google.com/search?q=", labels = { noCredentials: "Addresses cannot contain credentials", webOnly: "Only web addresses are supported" }): string {
++  const value = input.trim()
++  if (!value) return "about:blank"
++  if (value === "about:blank") return value
++  if (/^view-source:https?:\/\//i.test(value))
++    return sourcePrefix + resolveAddress(value.slice(sourcePrefix.length), search, labels)
++  if (/^chrome:\/\/extensions\/?$/i.test(value)) return extensionsPage
++  if (/^https?:\/\//i.test(value)) {
++    const parsed = new URL(value)
++    if (parsed.username || parsed.password) throw new Error(labels.noCredentials)
++    return value
++  }
++  const local = /^(localhost|[\w-]+\.localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?=[:/?#]|$)/i.test(value)
++  const host = /^(?:[^\s./:]+\.)+[^\s./:]+(?::\d+)?(?:[/?#].*)?$/u.test(value)
++  if (!/\s/.test(value) && (local || host)) {
++    const parsed = new URL(`${local ? "http" : "https"}://${value}`)
++    if (parsed.username || parsed.password) throw new Error(labels.noCredentials)
++    return parsed.href
++  }
++  if (/^[a-z][a-z\d+.-]*:/i.test(value)) throw new Error(labels.webOnly)
++  return `${search}${encodeURIComponent(value)}`
++}
++
++/** Where a web page is shown translated into `language`: the page is fetched and rewritten by the translation service. */
++export function translationOf(url: string, language: string): string {
++  return `https://translate.google.com/translate?sl=auto&tl=${encodeURIComponent(language)}&u=${encodeURIComponent(url)}`
++}
+diff --git a/packages/browser/src/core/commands.ts b/packages/browser/src/core/commands.ts
+new file mode 100644
+index 00000000..3e5e0498
+--- /dev/null
++++ b/packages/browser/src/core/commands.ts
+@@ -0,0 +1,87 @@
++/** Browser-level commands. The native guest claims the same chords before page content. */
++const paneCommands = [
++  "focus-address",
++  "reload",
++  "hard-reload",
++  "back",
++  "forward",
++  "stop",
++  "find",
++  "find-next",
++  "find-previous",
++  "bookmark",
++  "print",
++  "view-source"
++] as const
++export type PaneCommand = (typeof paneCommands)[number]
++export type BrowserCommand =
++  | PaneCommand
++  | "new-tab"
++  | "reopen-tab"
++  | "new-private-tab"
++  | "close-tab"
++  | "search-tabs"
++  | "previous-tab"
++  | "next-tab"
++  | "tab-last"
++  | "zoom-in"
++  | "zoom-out"
++  | "zoom-reset"
++  | `tab-${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8}`
++
++const plain: Record<string, BrowserCommand> = {
++  KeyL: "focus-address",
++  KeyR: "reload",
++  KeyT: "new-tab",
++  KeyW: "close-tab",
++  BracketLeft: "back",
++  BracketRight: "forward",
++  Period: "stop",
++  KeyF: "find",
++  KeyD: "bookmark",
++  KeyP: "print",
++  KeyG: "find-next",
++  Equal: "zoom-in",
++  Minus: "zoom-out",
++  Digit0: "zoom-reset",
++  NumpadAdd: "zoom-in",
++  NumpadSubtract: "zoom-out",
++  Numpad0: "zoom-reset",
++  Digit1: "tab-1",
++  Digit2: "tab-2",
++  Digit3: "tab-3",
++  Digit4: "tab-4",
++  Digit5: "tab-5",
++  Digit6: "tab-6",
++  Digit7: "tab-7",
++  Digit8: "tab-8",
++  Digit9: "tab-last"
++}
++const shifted: Record<string, BrowserCommand> = {
++  KeyR: "hard-reload",
++  KeyG: "find-previous",
++  KeyT: "reopen-tab",
++  KeyN: "new-private-tab",
++  KeyA: "search-tabs",
++  BracketLeft: "previous-tab",
++  BracketRight: "next-tab",
++  Equal: "zoom-in"
++}
++
++/** The command of a key press in the application document; mirrors the native guest filter. */
++export function keyCommand(event: {
++  code: string
++  metaKey: boolean
++  ctrlKey: boolean
++  altKey: boolean
++  shiftKey: boolean
++  isComposing?: boolean
++}): BrowserCommand | undefined {
++  if (!event.metaKey || event.ctrlKey || event.isComposing) return undefined
++  // Cmd+Option+U, as Chrome has it; no other chord takes Option.
++  if (event.altKey) return event.code === "KeyU" && !event.shiftKey ? "view-source" : undefined
++  return (event.shiftKey ? shifted : plain)[event.code]
++}
++
++export const isPaneCommand = (command: string): command is PaneCommand =>
++  (paneCommands as readonly string[]).includes(command)
+diff --git a/packages/browser/src/core/downloads.ts b/packages/browser/src/core/downloads.ts
+new file mode 100644
+index 00000000..ff735a3e
+--- /dev/null
++++ b/packages/browser/src/core/downloads.ts
+@@ -0,0 +1,50 @@
++import { createStore } from "zustand/vanilla"
++
++/** A download that has ended. Kept across restarts so the user can find the file again. */
++export interface DownloadRecord {
++  url: string
++  /** Where the file was saved; empty when nothing was written. */
++  path: string
++  state: "finished" | "canceled" | "failed"
++  at: number
++}
++
++const key = "alwith.browser.downloads.v1"
++const limit = 100
++const states = new Set(["finished", "canceled", "failed"])
++
++function decode(raw: string): DownloadRecord[] {
++  const value: unknown = JSON.parse(raw)
++  if (
++    !Array.isArray(value) ||
++    !value.every((entry: unknown) => {
++      if (typeof entry !== "object" || entry === null) return false
++      const { url, path, state, at } = entry as Record<string, unknown>
++      return typeof url === "string" && typeof path === "string" && states.has(state as string) && Number.isFinite(at)
++    })
++  )
++    throw new Error("Invalid browser downloads")
++  return value as DownloadRecord[]
++}
++
++export function loadDownloads(storage: Pick<Storage, "getItem"> = localStorage): DownloadRecord[] {
++  const raw = storage.getItem(key)
++  return raw === null ? [] : decode(raw)
++}
++
++/** The newest download comes first; the oldest fall off the end. */
++export function addDownload(records: readonly DownloadRecord[], record: DownloadRecord): DownloadRecord[] {
++  return [record, ...records].slice(0, limit)
++}
++
++export function createDownloadLibrary(storage: Pick<Storage, "getItem" | "setItem">) {
++const downloadStore = createStore<DownloadRecord[]>(() => loadDownloads(storage))
++const dispose = downloadStore.subscribe((records) => storage.setItem(key, JSON.stringify(records)))
++
++const recordDownload = (record: DownloadRecord) =>
++  downloadStore.setState((records) => addDownload(records, record), true)
++/** Forgets the list only; the files stay where they are. */
++const clearDownloads = () => downloadStore.setState([], true)
++
++return { downloadStore, recordDownload, clearDownloads, dispose }
++}
+diff --git a/packages/browser/src/core/library.ts b/packages/browser/src/core/library.ts
+new file mode 100644
+index 00000000..b6502a4f
+--- /dev/null
++++ b/packages/browser/src/core/library.ts
+@@ -0,0 +1,205 @@
++/** The user's own browsing library: visited pages, bookmarks and the search provider. Device-local. */
++import { createStore } from "zustand/vanilla"
++
++interface Visit {
++  url: string
++  title: string
++  visits: number
++  /** Milliseconds since the epoch of the latest visit. */
++  last: number
++}
++interface Bookmark {
++  url: string
++  title: string
++}
++export const searchProviders = {
++  google: { name: "Google", url: "https://www.google.com/search?q=" },
++  bing: { name: "Bing", url: "https://www.bing.com/search?q=" },
++  duckduckgo: { name: "DuckDuckGo", url: "https://duckduckgo.com/?q=" },
++  baidu: { name: "百度", url: "https://www.baidu.com/s?wd=" }
++} as const
++export type SearchProvider = keyof typeof searchProviders
++export interface Library {
++  history: Visit[]
++  bookmarks: Bookmark[]
++  search: SearchProvider
++}
++interface Suggestion {
++  url: string
++  title: string
++  bookmarked: boolean
++  /** Open in another tab, which choosing it shows. */
++  open?: boolean
++}
++
++const key = "alwith.browser.library.v1"
++const historyLimit = 2000
++const web = (url: unknown): url is string => typeof url === "string" && /^https?:\/\//i.test(url)
++const empty: Library = { history: [], bookmarks: [], search: "google" }
++
++function decode(raw: string): Library {
++  const value: unknown = JSON.parse(raw)
++  if (typeof value !== "object" || value === null) throw new Error("Invalid browser library")
++  const { history, bookmarks, search } = value as Record<string, unknown>
++  const text = (entry: unknown, field: string) => typeof (entry as Record<string, unknown>)[field] === "string"
++  const count = (entry: unknown, field: string) => Number.isFinite((entry as Record<string, unknown>)[field])
++  const entries = (list: unknown, valid: (entry: unknown) => boolean) =>
++    Array.isArray(list) &&
++    list.every((entry) => typeof entry === "object" && entry !== null && web((entry as Bookmark).url) && valid(entry))
++  if (
++    !entries(history, (entry) => text(entry, "title") && count(entry, "visits") && count(entry, "last")) ||
++    !entries(bookmarks, (entry) => text(entry, "title")) ||
++    typeof search !== "string" ||
++    !(search in searchProviders)
++  )
++    throw new Error("Invalid browser library")
++  return { history: history as Visit[], bookmarks: bookmarks as Bookmark[], search: search as SearchProvider }
++}
++
++export function loadLibrary(storage: Pick<Storage, "getItem"> = localStorage): Library {
++  const raw = storage.getItem(key)
++  return raw === null ? empty : decode(raw)
++}
++
++/** A visit moves its page to the front; the oldest pages fall off the end. */
++export function recordVisit(history: readonly Visit[], url: string, title: string, now: number): Visit[] {
++  if (!web(url)) return [...history]
++  const previous = history.find((visit) => visit.url === url)
++  return [
++    { url, title: title || previous?.title || "", visits: (previous?.visits ?? 0) + 1, last: now },
++    ...history.filter((visit) => visit.url !== url)
++  ].slice(0, historyLimit)
++}
++
++const day = 86_400_000
++/** How strongly a page answers what was typed; 0 means it does not. */
++function relevance(query: string, url: string, title: string): number {
++  const host = new URL(url).host.replace(/^www\./, "")
++  const address = url.replace(/^https?:\/\/(www\.)?/i, "").toLowerCase()
++  if (host.startsWith(query) || address.startsWith(query)) return 4
++  if (host.includes(query)) return 3
++  if (title.toLowerCase().includes(query)) return 2
++  return address.includes(query) ? 1 : 0
++}
++
++/**
++ * Pages for what the user is typing: bookmarks, visited pages and pages open in other tabs, the best
++ * answer first. A page that is already open is offered as its tab.
++ */
++export function suggest(
++  library: Library,
++  input: string,
++  now: number,
++  limit = 6,
++  open: readonly { url: string; title: string }[] = []
++): Suggestion[] {
++  const query = input
++    .trim()
++    .toLowerCase()
++    .replace(/^https?:\/\/(www\.)?/, "")
++  if (!query) return []
++  const bookmarked = new Set(library.bookmarks.map((bookmark) => bookmark.url))
++  const visited = new Map(library.history.map((visit) => [visit.url, visit]))
++  const shown = new Set(open.map((page) => page.url))
++  const pages = new Map<string, string>()
++  for (const page of [...open, ...library.bookmarks, ...library.history])
++    if (!pages.has(page.url)) pages.set(page.url, page.title)
++  return [...pages]
++    .map(([url, title]) => {
++      const match = relevance(query, url, title)
++      const visit = visited.get(url)
++      // Often and recently visited pages rise within the same kind of match.
++      const habit = visit ? Math.log2(1 + visit.visits) / (1 + (now - visit.last) / (7 * day)) : 0
++      return {
++        url,
++        title,
++        bookmarked: bookmarked.has(url),
++        open: shown.has(url),
++        match,
++        // Among equal answers, the page that is already open comes first.
++        score: match * 10 + habit + (bookmarked.has(url) ? 1 : 0) + (shown.has(url) ? 2 : 0)
++      }
++    })
++    .filter((page) => page.match > 0)
++    .toSorted((a, b) => b.score - a.score || a.url.length - b.url.length)
++    .slice(0, limit)
++    .map(({ url, title, bookmarked, open }) => ({ url, title, bookmarked, ...(open && { open }) }))
++}
++
++/** The pages a start page offers: most used first. */
++export function topSites(history: readonly Visit[], limit = 8): Visit[] {
++  return history.toSorted((a, b) => b.visits - a.visits || b.last - a.last).slice(0, limit)
++}
++
++const entities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", apos: "'" }
++
++/**
++ * Web pages in a bookmarks file the user chose: the HTML export every browser
++ * writes, or a Chromium `Bookmarks` file. Folders are flattened.
++ */
++export function parseBookmarks(file: string, invalidFileLabel = "This is not a bookmark file"): Bookmark[] {
++  const pages: Bookmark[] = []
++  const add = (url: unknown, title: unknown) => {
++    if (web(url)) pages.push({ url, title: typeof title === "string" ? title : "" })
++  }
++  if (file.trimStart().startsWith("{")) {
++    const collect = (node: unknown) => {
++      if (typeof node !== "object" || node === null) return
++      const { type, url, name, children } = node as Record<string, unknown>
++      if (type === "url") add(url, name)
++      if (Array.isArray(children)) children.forEach(collect)
++    }
++    const roots = (JSON.parse(file) as { roots?: unknown }).roots
++    if (typeof roots !== "object" || roots === null) throw new Error(invalidFileLabel)
++    Object.values(roots).forEach(collect)
++    return pages
++  }
++  const decode = (text: string) =>
++    text.replaceAll(/&(amp|lt|gt|quot|#39|apos);/g, (_, name: string) => entities[name]!).trim()
++  for (const [, url, title] of file.matchAll(/<a\s[^>]*?href\s*=\s*"([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi))
++    add(decode(url!), decode(title!.replaceAll(/<[^>]*>/g, "")))
++  if (pages.length === 0 && !/<a\s/i.test(file)) throw new Error(invalidFileLabel)
++  return pages
++}
++
++
++/** Each host owns its storage and disposal; importing the package never opens a browser profile. */
++export function createBrowserLibrary(storage: Pick<Storage, "getItem" | "setItem">) {
++const libraryStore = createStore<Library>(() => loadLibrary(storage))
++const dispose = libraryStore.subscribe((library) => storage.setItem(key, JSON.stringify(library)))
++
++const visit = (url: string, title: string) =>
++  libraryStore.setState((library) => ({ history: recordVisit(library.history, url, title, Date.now()) }))
++/** The title arrives after the visit; it never counts as another one. */
++const retitle = (url: string, title: string) =>
++  libraryStore.setState((library) => ({
++    history: library.history.map((entry) => (entry.url === url ? { ...entry, title } : entry)),
++    bookmarks: library.bookmarks.map((entry) => (entry.url === url && !entry.title ? { ...entry, title } : entry))
++  }))
++const clearHistory = () => libraryStore.setState({ history: [] })
++const removeVisit = (url: string) =>
++  libraryStore.setState((library) => ({ history: library.history.filter((entry) => entry.url !== url) }))
++const toggleBookmark = (url: string, title: string) =>
++  libraryStore.setState((library) => ({
++    bookmarks: library.bookmarks.some((bookmark) => bookmark.url === url)
++      ? library.bookmarks.filter((bookmark) => bookmark.url !== url)
++      : web(url)
++        ? [...library.bookmarks, { url, title }]
++        : library.bookmarks
++  }))
++
++/** Add pages the library does not have yet; returns how many were new. */
++function addBookmarks(pages: readonly { url: string; title: string }[]): number {
++  let added = 0
++  libraryStore.setState((library) => {
++    const known = new Set(library.bookmarks.map((bookmark) => bookmark.url))
++    const fresh = pages.filter((page) => web(page.url) && !known.has(page.url) && known.add(page.url))
++    added = fresh.length
++    return { bookmarks: [...library.bookmarks, ...fresh.map(({ url, title }) => ({ url, title }))] }
++  })
++  return added
++}
++const  setSearchProvider = (search: SearchProvider) => libraryStore.setState({ search })
++
++return {libraryStore, visit, retitle, clearHistory, removeVisit, toggleBookmark, addBookmarks, setSearchProvider, dispose}
++}
+diff --git a/packages/browser/src/core/tab-groups.ts b/packages/browser/src/core/tab-groups.ts
+new file mode 100644
+index 00000000..76243712
+--- /dev/null
++++ b/packages/browser/src/core/tab-groups.ts
+@@ -0,0 +1,89 @@
++/** Tabs the user keeps together under a name and a colour. A group's tabs stand side by side in the strip. */
++export const groupColors = [1, 2, 3, 4, 5] as const
++export type GroupColor = (typeof groupColors)[number]
++export interface TabGroup {
++  id: string
++  title: string
++  color: GroupColor
++  /** Its tabs are put away behind its name. */
++  collapsed?: boolean
++  /** The conversation whose pages this managed group contains. */
++  sessionId?: string
++}
++interface Grouped {
++  id: string
++  pinned?: boolean
++  group?: string
++}
++
++/** Reuse one visible group per conversation, independent of the window hosting its chat. */
++export function addSessionTab<T extends Grouped>(
++  tabs: readonly T[],
++  groups: readonly TabGroup[],
++  tab: T,
++  sessionId?: string
++) {
++  if (!sessionId) return { tabs: [...tabs, tab], groups: [...groups] }
++  const id = `ai:${sessionId}`
++  const existing = groups.find((group) => group.id === id)
++  const index = groups.filter((group) => group.sessionId).length
++  const group: TabGroup = existing ?? {
++    id,
++    sessionId,
++    title: `AI ${index + 1}`,
++    color: groupColors[index % groupColors.length]!
++  }
++  return {
++    tabs: joinGroup([...tabs, tab], tab.id, id),
++    groups: existing
++      ? groups.map((entry) => (entry.id === id ? { ...entry, collapsed: false } : entry))
++      : [...groups, group]
++  }
++}
++
++/** Put a tab in a group, after the tabs the group already has. A pinned tab stays out. */
++export function joinGroup<T extends Grouped>(tabs: readonly T[], id: string, group: string): T[] {
++  const tab = tabs.find((entry) => entry.id === id)
++  if (!tab || tab.pinned || tab.group === group) return [...tabs]
++  const others = tabs.filter((entry) => entry.id !== id)
++  const last = others.findLastIndex((entry) => entry.group === group)
++  const joined = { ...tab, group }
++  if (last === -1) return tabs.map((entry) => (entry.id === id ? joined : entry))
++  return [...others.slice(0, last + 1), joined, ...others.slice(last + 1)]
++}
++
++/** Take a tab out of its group, to just after the tabs that stay in it. */
++export function leaveGroup<T extends Grouped>(tabs: readonly T[], id: string): T[] {
++  const tab = tabs.find((entry) => entry.id === id)
++  if (!tab || tab.group === undefined) return [...tabs]
++  const others = tabs.filter((entry) => entry.id !== id)
++  const last = others.findLastIndex((entry) => entry.group === tab.group)
++  const free = { ...tab, group: undefined }
++  if (last === -1) return tabs.map((entry) => (entry.id === id ? free : entry))
++  return [...others.slice(0, last + 1), free, ...others.slice(last + 1)]
++}
++
++/**
++ * The group of a tab that was just moved along the strip: dropped between two tabs of one group it joins them;
++ * taken away from the other tabs of its own it leaves; alone in its group it takes the group along.
++ */
++export function settleGroup<T extends Grouped>(tabs: readonly T[], id: string): T[] {
++  const index = tabs.findIndex((entry) => entry.id === id)
++  const tab = tabs[index]
++  if (!tab) return [...tabs]
++  const before = tabs[index - 1]?.group
++  const after = tabs[index + 1]?.group
++  const alone = tab.group !== undefined && !tabs.some((entry) => entry.id !== id && entry.group === tab.group)
++  const group = tab.pinned
++    ? undefined
++    : before !== undefined && before === after
++      ? before
++      : alone || (tab.group !== undefined && (before === tab.group || after === tab.group))
++        ? tab.group
++        : undefined
++  return group === tab.group ? [...tabs] : tabs.map((entry) => (entry.id === id ? { ...entry, group } : entry))
++}
++
++/** The groups that still have a tab. */
++export const usedGroups = (groups: readonly TabGroup[], tabs: readonly Grouped[]) =>
++  groups.filter((group) => tabs.some((tab) => tab.group === group.id))
+diff --git a/packages/browser/src/core/tab-order.ts b/packages/browser/src/core/tab-order.ts
+new file mode 100644
+index 00000000..906147b2
+--- /dev/null
++++ b/packages/browser/src/core/tab-order.ts
+@@ -0,0 +1,46 @@
++/** Pinned tabs come first; a tab moves only among its own kind. */
++interface Ordered {
++  id: string
++  pinned?: boolean
++}
++
++/** Put `moved` where `target` is. A pinned tab is not dragged among the others, nor the other way. */
++export function moveTab<T extends Ordered>(tabs: readonly T[], moved: string, target: string): T[] {
++  const from = tabs.findIndex((tab) => tab.id === moved)
++  const to = tabs.findIndex((tab) => tab.id === target)
++  if (from === -1 || to === -1 || from === to || Boolean(tabs[from]!.pinned) !== Boolean(tabs[to]!.pinned))
++    return [...tabs]
++  const next = [...tabs]
++  const [tab] = next.splice(from, 1)
++  next.splice(to, 0, tab!)
++  return next
++}
++
++/** Pin a tab, which takes it to the end of the pinned ones, or unpin it, which takes it to the head of the rest. */
++export function pinTab<T extends Ordered>(tabs: readonly T[], id: string, pinned: boolean): T[] {
++  const tab = tabs.find((entry) => entry.id === id)
++  if (!tab || Boolean(tab.pinned) === pinned) return [...tabs]
++  const others = tabs.filter((entry) => entry.id !== id)
++  const boundary = others.filter((entry) => entry.pinned).length
++  return [...others.slice(0, boundary), { ...tab, pinned }, ...others.slice(boundary)]
++}
++
++/** A copy of a tab, placed right after it. */
++export function insertAfter<T extends Ordered>(tabs: readonly T[], id: string, created: T): T[] {
++  const index = tabs.findIndex((tab) => tab.id === id)
++  return index === -1 ? [...tabs, created] : [...tabs.slice(0, index + 1), created, ...tabs.slice(index + 1)]
++}
++
++/**
++ * Put a tab at a place counted along the whole strip, as an extension asks. It stays among its own kind: a
++ * place before the last pinned tab, or after it for a pinned one, is the nearest it may take. Negative is the end.
++ */
++export function moveTo<T extends Ordered>(tabs: readonly T[], id: string, index: number): T[] {
++  const tab = tabs.find((entry) => entry.id === id)
++  if (!tab) return [...tabs]
++  const others = tabs.filter((entry) => entry.id !== id)
++  const boundary = others.filter((entry) => entry.pinned).length
++  const [first, last] = tab.pinned ? [0, boundary] : [boundary, others.length]
++  const place = index < 0 ? last : Math.min(Math.max(index, first), last)
++  return [...others.slice(0, place), tab, ...others.slice(place)]
++}
+diff --git a/packages/browser/src/core/tab-store.ts b/packages/browser/src/core/tab-store.ts
+new file mode 100644
+index 00000000..bc7dc58a
+--- /dev/null
++++ b/packages/browser/src/core/tab-store.ts
+@@ -0,0 +1,140 @@
++import { type GroupColor, groupColors } from "./tab-groups"
++
++/** Ordinary tabs survive an application restart. AI-bound tabs belong to their conversation and do not. */
++interface SavedTab {
++  url: string
++  title: string
++  pinned?: boolean
++  history?: TabHistory
++  /** Which of the saved groups the tab is in, by its place among them. */
++  group?: number
++}
++/** A group of tabs as it is kept: its tabs name it by its place here. */
++export interface SavedGroup {
++  title: string
++  color: GroupColor
++  collapsed?: boolean
++}
++/** A tab's session history: the pages behind and ahead of the one it shows. */
++export interface TabHistory {
++  /** `state` is what the page was left in, scroll position and form contents, as the browser encodes it. */
++  entries: { url: string; title: string; state?: string }[]
++  shown: number
++}
++/** A history a tab can resume: websites only, showing the tab's own address. */
++export const resumable = (history: unknown, url: string): history is TabHistory => {
++  if (typeof history !== "object" || history === null) return false
++  const { entries, shown } = history as Record<string, unknown>
++  return (
++    Array.isArray(entries) &&
++    typeof shown === "number" &&
++    entries.every(
++      (entry): entry is TabHistory["entries"][number] =>
++        typeof entry === "object" &&
++        entry !== null &&
++        typeof (entry as { url: unknown }).url === "string" &&
++        typeof (entry as { title: unknown }).title === "string" &&
++        ["string", "undefined"].includes(typeof (entry as { state: unknown }).state) &&
++        restorable((entry as { url: string }).url)
++    ) &&
++    entries[shown]?.url === url
++  )
++}
++export interface SavedTabs {
++  tabs: SavedTab[]
++  selected: number
++  groups?: SavedGroup[]
++}
++
++const key = "alwith.browser.tabs.v1"
++const limit = 50
++function restorable(url: string) {
++  return /^https?:\/\//i.test(url)
++}
++
++export function loadTabs(storage: Pick<Storage, "getItem"> = localStorage): SavedTabs | undefined {
++  const raw = storage.getItem(key)
++  if (raw === null) return undefined
++  const value: unknown = JSON.parse(raw)
++  if (typeof value !== "object" || value === null) throw new Error("Invalid saved browser tabs")
++  const { tabs, selected, groups = [] } = value as Record<string, unknown>
++  if (
++    !Array.isArray(groups) ||
++    !groups.every(
++      (group): group is SavedGroup =>
++        typeof group === "object" &&
++        group !== null &&
++        typeof (group as SavedGroup).title === "string" &&
++        groupColors.includes((group as SavedGroup).color) &&
++        ["boolean", "undefined"].includes(typeof (group as SavedGroup).collapsed)
++    ) ||
++    !Array.isArray(tabs) ||
++    typeof selected !== "number" ||
++    !tabs.every(
++      (tab): tab is SavedTab =>
++        typeof tab === "object" &&
++        tab !== null &&
++        typeof (tab as SavedTab).url === "string" &&
++        typeof (tab as SavedTab).title === "string" &&
++        ["boolean", "undefined"].includes(typeof (tab as SavedTab).pinned) &&
++        restorable((tab as SavedTab).url) &&
++        ((tab as SavedTab).group === undefined || groups[(tab as SavedTab).group!] !== undefined) &&
++        ((tab as SavedTab).history === undefined || resumable((tab as SavedTab).history, (tab as SavedTab).url))
++    )
++  )
++    throw new Error("Invalid saved browser tabs")
++  if (tabs.length === 0) return undefined
++  return {
++    tabs,
++    selected: Math.min(Math.max(0, Math.trunc(selected)), tabs.length - 1),
++    ...(groups.length > 0 && { groups })
++  }
++}
++
++export function saveTabs(
++  tabs: readonly {
++    url?: string
++    title: string
++    bound: boolean
++    pinned?: boolean
++    history?: TabHistory
++    group?: string
++  }[],
++  selected: number,
++  storage: Pick<Storage, "setItem" | "removeItem"> = localStorage,
++  groups: readonly (SavedGroup & { id: string })[] = []
++) {
++  const kept = tabs
++    .flatMap((tab, index) =>
++      !tab.bound && tab.url !== undefined && restorable(tab.url)
++        ? [{ url: tab.url, title: tab.title, pinned: tab.pinned, history: tab.history, group: tab.group, index }]
++        : []
++    )
++    .slice(-limit)
++  if (kept.length === 0) {
++    storage.removeItem(key)
++    return
++  }
++  const position = kept.findIndex(({ index }) => index === selected)
++  // Only the groups a kept tab is in are kept, named by their place among those.
++  const keptGroups = groups.filter((group) => kept.some((tab) => tab.group === group.id))
++  storage.setItem(
++    key,
++    JSON.stringify({
++      tabs: kept.map(({ url, title, pinned, history, group }) => ({
++        url,
++        title,
++        ...(pinned && { pinned }),
++        ...(keptGroups.some((entry) => entry.id === group) && {
++          group: keptGroups.findIndex((entry) => entry.id === group)
++        }),
++        // A history the tab has moved on from is not the one it would resume.
++        ...(resumable(history, url) && { history })
++      })),
++      selected: position === -1 ? kept.length - 1 : position,
++      ...(keptGroups.length > 0 && {
++        groups: keptGroups.map(({ title, color, collapsed }) => ({ title, color, ...(collapsed && { collapsed }) }))
++      })
++    } satisfies SavedTabs)
++  )
++}
+diff --git a/packages/browser/test/setup-dom.ts b/packages/browser/test/setup-dom.ts
+new file mode 100644
+index 00000000..0bbbec3d
+--- /dev/null
++++ b/packages/browser/test/setup-dom.ts
+@@ -0,0 +1,2 @@
++import { GlobalRegistrator } from "@happy-dom/global-registrator"
++if (!GlobalRegistrator.isRegistered) GlobalRegistrator.register()
