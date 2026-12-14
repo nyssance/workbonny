@@ -123,7 +123,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
         .invoke_handler(tauri::generate_handler![pick, restore, refresh, image, open_original, preview, close])
         .on_window_ready(|window| {
             let app = window.app_handle().clone(); let label = window.label().to_string();
-            window.on_window_event(move |event| { if matches!(event, tauri::WindowEvent::Destroyed) { if let Ok(mut state) = app.state::<Gallery>().inner.lock() { state.sessions.remove(&label); } } });
+            window.on_window_event(move |event| { if matches!(event, tauri::WindowEvent::Destroyed) && let Ok(mut state) = app.state::<Gallery>().inner.lock() { state.sessions.remove(&label); } });
         })
         .build()
 }

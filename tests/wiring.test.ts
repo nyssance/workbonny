@@ -42,7 +42,7 @@ mock.module("@tauri-apps/api/core", () => ({
       case "plugin:alwith-store|store_entries": return { ...values }
       case "plugin:alwith-store|store_set":
         values[args.key] = args.value
-        emit("store-changed", { store: args.store, key: args.key, value: args.value })
+        emit("plugin:alwith-store:store-changed", { store: args.store, key: args.key, value: args.value })
         return
       case "plugin:alwith-store|store_delete": delete values[args.key]; return
       case "plugin:alwith-store|store_reload": return
@@ -116,11 +116,11 @@ test("settings round-trip through named storage and propagate cross-window chang
   await settings.set("acceptance.fixture", "dark")
   await settings.reload()
   expect(await settings.get("acceptance.fixture")).toBe("dark")
-  emit("store-changed", { store: "another-store", key: "acceptance.fixture", value: "ignored" })
-  emit("store-changed", { store: "settings", key: "acceptance.fixture", value: "light" })
+  emit("plugin:alwith-store:store-changed", { store: "another-store", key: "acceptance.fixture", value: "ignored" })
+  emit("plugin:alwith-store:store-changed", { store: "settings", key: "acceptance.fixture", value: "light" })
   expect(changes).toEqual(["dark", "light"])
   unsubscribe()
-  emit("store-changed", { store: "settings", key: "acceptance.fixture", value: "ignored" })
+  emit("plugin:alwith-store:store-changed", { store: "settings", key: "acceptance.fixture", value: "ignored" })
   expect(changes).toHaveLength(2)
   await settings.delete("acceptance.fixture")
   expect(await settings.has("acceptance.fixture")).toBe(false)
