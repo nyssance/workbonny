@@ -23,8 +23,8 @@
   "dependencies": {
     "@alwith/api": "^0.6.5",
     "@alwith/module-auth": "^0.6.12",
-    "@alwith/module-chat": "^0.6.72",
-    "@alwith/module-desktop-shell": "^0.6.18",
+    "@alwith/module-chat": "^0.6.78",
+    "@alwith/module-desktop-shell": "^0.6.20",
     "@alwith/module-extension": "^0.6.2",
     "@alwith/module-store": "^0.6.1",
     "@alwith/runtime": "^0.6.2",
@@ -59,7 +59,7 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "shadcn": "^4.24.1",
-    "vite": "^8.4.2",
+    "vite": "^8.4.3",
     "@nyssance/cef-rs": "^158.0.28",
     "@nyssance/tauri-runtime-cef": "^158.1.6"
   },
