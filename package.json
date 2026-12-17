@@ -60,8 +60,8 @@
     "@vitejs/plugin-react": "^6.3.1",
     "shadcn": "^4.24.1",
     "vite": "^8.4.3",
-    "@nyssance/cef-rs": "^158.0.28",
-    "@nyssance/tauri-runtime-cef": "^158.1.6"
+    "@nyssance/cef-rs": "^160.0.2",
+    "@nyssance/tauri-runtime-cef": "^160.0.2"
   },
   "optionalDependencies": {
     "@oven/bun-darwin-aarch64": "^1.4.5",
