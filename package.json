@@ -61,7 +61,7 @@
     "shadcn": "^4.24.1",
     "vite": "^8.4.4",
     "@nyssance/cef-rs": "^160.0.2",
-    "@nyssance/tauri-runtime-cef": "^160.0.2"
+    "@nyssance/tauri-runtime-cef": "^160.0.3"
   },
   "optionalDependencies": {
     "@oven/bun-darwin-aarch64": "^1.4.5",

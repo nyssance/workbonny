@@ -37,7 +37,7 @@
       },
       "devDependencies": {
         "@nyssance/cef-rs": "^160.0.2",
-        "@nyssance/tauri-runtime-cef": "^160.0.2",
+        "@nyssance/tauri-runtime-cef": "^160.0.3",
         "@nyssance/tsconfig": "^0.1.2",
         "@tauri-apps/cli": "^3.0.0-alpha.7",
         "@types/bun": "^1.4.5",
@@ -272,7 +272,7 @@
 
     "@nyssance/shadcn": ["@nyssance/shadcn@4.24.2", "", { "dependencies": { "@base-ui/react": "^1.9.0", "@shadcn/react": "^0.3.1", "class-variance-authority": "^0.7.1", "cmdk": "^1.1.1", "cn": "^0.5.2", "embla-carousel-react": "^8.6.0", "input-otp": "^1.5.0", "lucide-react": "^1.91.0", "next-themes": "^0.4.6", "react-day-picker": "^10.0.3", "react-resizable-panels": "^4.27.3", "recharts": "3.8.0", "shiki": "^4.6.1", "sonner": "^2.0.8" }, "peerDependencies": { "react": "^19.3.1", "react-dom": "^19.3.1", "vite": ">=8" }, "optionalPeers": ["vite"] }, "sha512-oY8NFi43mwZQxOV/NMjCQBtPoaSj6eq4li0S45wjOSbmblLZ48rpBYrA0tVsUwT9gEscSrGKodoSfvGSwQ1H5g=="],
 
-    "@nyssance/tauri-runtime-cef": ["@nyssance/tauri-runtime-cef@160.0.2", "", {}, "sha512-iX1ePNe+6p8zAoT5xIG/iEcLxsH5OHBu0nhCNiKZ5lXdmNBs/aR76X/CsUy6OmbrWJvkjB7BpSeR8FAgf2JOow=="],
+    "@nyssance/tauri-runtime-cef": ["@nyssance/tauri-runtime-cef@160.0.3", "", {}, "sha512-1Vl+D9Lm5xNUcQgu89hQ27KdBbZYfPuukd5my2jHoKQ6vtB4WGsNISL3VVP6vRJR/s0JIMowHsrVtZtS25cs8w=="],
 
     "@nyssance/tsconfig": ["@nyssance/tsconfig@0.1.2", "", {}, "sha512-BQ0PzHmJEQJQ0oQ+2sVEAsxzz5LEcq3kPKVcXMg1JJxt219C24wQab6z9FuC/JJzyM6XIQQpYLNU3UhvNL3hfA=="],
 
@@ -718,7 +718,7 @@
 
     "hast-util-whitespace": ["hast-util-whitespace@3.0.0", "https://registry.npmmirror.com/hast-util-whitespace/-/hast-util-whitespace-3.0.0.tgz", { "dependencies": { "@types/hast": "^3.0.0" } }, "sha512-88JUN06ipLwsnv+dVn+OIYOvAuvBMy/Qoi6O7mQHxdPXpjy+Cd6xRkWwux7DKO+4sYILtLBRIKgsdpS2gQc7qw=="],
 
-    "highlight.js": ["highlight.js@11.13.0", "", {}, "sha512-eyn4tCkC3kKevzvqd8cCxa2q32BRvWj9unB3+4X+2O1JYYuet+bOcKi5eSmnj/T4efffovvinVoYZa0qO/PgQw=="],
+    "highlight.js": ["highlight.js@11.13.0", "https://registry.npmmirror.com/highlight.js/-/highlight.js-11.13.0.tgz", {}, "sha512-eyn4tCkC3kKevzvqd8cCxa2q32BRvWj9unB3+4X+2O1JYYuet+bOcKi5eSmnj/T4efffovvinVoYZa0qO/PgQw=="],
 
     "html-parse-stringify": ["html-parse-stringify@4.0.1", "https://registry.npmmirror.com/html-parse-stringify/-/html-parse-stringify-4.0.1.tgz", {}, "sha512-0zHsZJrK7S3K2aucXWL6ycoYJ/iNtIcFHC/nYQgFklPtrv5LpJctIiSCroWZWeuoXvuyFdzp6KzjJQ+OT5MfFw=="],
 
@@ -1098,7 +1098,7 @@
 
     "which": ["which@4.0.0", "https://registry.npmmirror.com/which/-/which-4.0.0.tgz", { "dependencies": { "isexe": "^3.1.1" }, "bin": { "node-which": "bin/which.js" } }, "sha512-GlaYyEb07DPxYCKhKzplCWBJtvxZcZMrL+4UkrTSJHHPyZU4mYYTv3qaOe77H7EODLSSopAUFAc6W8U4yqvscg=="],
 
-    "ws": ["ws@8.23.3", "", { "peerDependencies": { "bufferutil": "^4.0.1", "utf-8-validate": ">=5.0.2" }, "optionalPeers": ["bufferutil", "utf-8-validate"] }, "sha512-ezVYJPCegmCKBHT601xMRCmEkPIfkpOPwDjbAtrqG2JTYl5BlJgC5EUDoHRCq81oSMoqA0Tr0S4pns1xtL+PSg=="],
+    "ws": ["ws@8.23.3", "https://registry.npmmirror.com/ws/-/ws-8.23.3.tgz", { "peerDependencies": { "bufferutil": "^4.0.1", "utf-8-validate": ">=5.0.2" }, "optionalPeers": ["bufferutil", "utf-8-validate"] }, "sha512-ezVYJPCegmCKBHT601xMRCmEkPIfkpOPwDjbAtrqG2JTYl5BlJgC5EUDoHRCq81oSMoqA0Tr0S4pns1xtL+PSg=="],
 
     "ws-transport": ["ws@8.23.2", "https://registry.npmmirror.com/ws/-/ws-8.23.2.tgz", { "peerDependencies": { "bufferutil": "^4.0.1", "utf-8-validate": ">=5.0.2" }, "optionalPeers": ["bufferutil", "utf-8-validate"] }, "sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g=="],
 
